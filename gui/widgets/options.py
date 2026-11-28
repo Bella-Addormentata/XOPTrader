@@ -278,6 +278,26 @@ class OptionsWidget(QWidget):
 
     # -- wiring -----------------------------------------------------------------
 
+    def follow_disk_change(self, config_path: Path) -> None:
+        """[CONFIG-WATCH] config.yaml was edited outside the app: take it up as a save.
+
+        Nothing checked the edit before it was written, as Settings checks a
+        save: options that no longer load (a typo, a value out of range) are
+        not taken up, and a running book keeps the settings it started with
+        until the file loads again. The page says why. options.enabled set
+        false is a setting like any other: the book switches off.
+        """
+        problem = options_runner.disk_settings_problem(config_path)
+        if problem:
+            text = (
+                f"config.yaml changed outside the app, but its options do not load ({problem}). "
+                "The book keeps the settings it started with until they do."
+            )
+            self._held.setText(text)
+            _log.warning("[Options] %s", text)
+            return
+        self.attach(config_path, resume=False)
+
     def attach(self, config_path: Path, *, resume: bool = True) -> None:
         """Point the page at config.yaml and take up the remembered mode.
 

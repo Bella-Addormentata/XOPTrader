@@ -308,6 +308,8 @@ class MainWindow(QMainWindow):
         self.metrics_service = metrics_service
         self.db_service = db_service
         self._bridge: Optional[Any] = None  # Set via set_bridge()
+        # [CONFIG-WATCH] Notices config.yaml edited outside the app (set_bridge).
+        self._config_watch: Any | None = None
         # [STOPDRAIN] True from a Cancel All click until the book is
         # verifiably flat; gates a re-arm from posting over unconfirmed
         # cancel spends.
@@ -732,6 +734,8 @@ class MainWindow(QMainWindow):
                     "No configuration file found. "
                     "Please fill in your credentials here and click Save."
                 )
+        # [CONFIG-WATCH] config.yaml edited outside the app is taken up as a save.
+        self._start_config_watch(bridge)
 
         # -- Dashboard context menu -> page switching ----------------------
         dashboard = self._unwrap(self._dashboard)
@@ -2595,6 +2599,60 @@ class MainWindow(QMainWindow):
         wallet = self._unwrap(self._wallet_balances)
         if wallet is not None and hasattr(wallet, "set_sizing_paths"):
             wallet.set_sizing_paths(cfg, db)
+
+    def _start_config_watch(self, bridge: Any) -> None:
+        """[CONFIG-WATCH] Watch the bridge's config.yaml for edits made outside the app."""
+        from pathlib import Path
+
+        try:
+            from gui.services.config_watch import ConfigFileWatcher
+        except Exception:  # noqa: BLE001 - the app runs on without it
+            _log.exception("[CONFIG-WATCH] the config.yaml watcher could not start")
+            return
+        try:
+            path: Path | None = Path(bridge.config_service.path)
+        except Exception:  # noqa: BLE001 - a bridge without a config path
+            path = None
+        if self._config_watch is None:
+            self._config_watch = ConfigFileWatcher(self)
+            self._config_watch.changed_on_disk.connect(self._on_config_changed_on_disk)
+            settings = self._settings_widget
+            if settings is not None and hasattr(settings, "config_saved"):
+                # A Save (or a Save to another file) moves the watch to the
+                # file just written; what it holds is this app's own.
+                settings.config_saved.connect(self._config_watch.watch)
+        self._config_watch.watch(path if path is not None and path.is_file() else None)
+
+    def _on_config_changed_on_disk(self, path: str) -> None:
+        """[CONFIG-WATCH] config.yaml was edited outside the app: take it up as a Settings save.
+
+        The Settings page shows the file (one with unsaved edits keeps them
+        and says so), the bridge re-reads it, the running engine is asked to
+        re-read it -- it applies what it can live, lists the rest for a
+        restart, or rejects the file and keeps its settings -- and the
+        options book restarts with its new settings, if they changed and load.
+        """
+        from pathlib import Path
+
+        settings = self._unwrap(self._settings_widget)
+        if settings is not None and hasattr(settings, "take_up_disk_change"):
+            try:
+                settings.take_up_disk_change(path)
+            except Exception:  # noqa: BLE001 - the page keeps what it shows
+                _log.exception("[CONFIG-WATCH] the Settings page could not re-read %s", path)
+        bridge = self._bridge
+        if bridge is not None and hasattr(bridge, "update_config_path"):
+            try:
+                bridge.update_config_path(path)
+            except Exception:  # noqa: BLE001 - the engine nudge below still goes
+                _log.exception("[CONFIG-WATCH] the bridge could not re-read %s", path)
+        self._nudge_engine_config_reload(path)
+        options_page = self._unwrap(getattr(self, "_options_widget", None))
+        if options_page is not None and hasattr(options_page, "follow_disk_change"):
+            try:
+                options_page.follow_disk_change(Path(path))
+            except Exception:  # noqa: BLE001 - the page says why; the app goes on
+                _log.exception("[Options] page could not follow the edited config")
 
     def _follow_options_config(self, new_path: Any = None) -> None:
         """[OPTIONS] Settings saved a config: point the Options page at it."""

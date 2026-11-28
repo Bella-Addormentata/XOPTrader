@@ -7,6 +7,26 @@ Versioning follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Settings: config.yaml edited outside the app is kept and taken up
+
+- **A Settings save keeps what changed in config.yaml beside it.** The page
+  read the file once and wrote back what it had read, with its edits on top,
+  so an edit made to the file in the meantime (by hand, by a script) was
+  undone by the next save of anything. A save now takes every value that
+  changed in the file since the page read it, and that the page did not edit,
+  from the file. Where both changed the same setting the page's edit wins, and
+  the log names it. Pairs are matched by name, so a pair switched off in the
+  file and another switched off on the page both stay off.
+- **The app takes up config.yaml edited outside it, as it takes up a save.**
+  It looks at the file every 5 seconds. Once an edit has settled and the file
+  parses, the Settings page shows it (a page with unsaved edits keeps them and
+  says the file changed; Reset then shows the file), the running engine
+  re-reads it (applying what it can live, as after a save), and the options
+  book restarts with its new settings when they changed. Options that no
+  longer load are not taken up: the book keeps the settings it started with,
+  and the Options page says why. The app's own writes (Settings, the Wallet
+  tab's Apply) are not mistaken for outside edits.
+
 ### Options: listings are no longer refused through a slow heartbeat
 
 - **The engine publishes every refresh of its fence list**, not only the one
