@@ -583,12 +583,10 @@ public:
     boost::asio::awaitable<void> refresh_now()
     {
         Refresher refresher;
-        RefreshListener listener;
         {
             std::lock_guard lock(mtx_);
             if (!on()) co_return;
             refresher = refresher_;
-            listener = on_refresh_;
         }
         if (!refresher) {
             mark_failed("no refresher installed");
@@ -598,6 +596,14 @@ public:
             } catch (const std::exception& e) {
                 mark_failed(e.what());
             }
+        }
+        // The listener as it stands AFTER the refresh, not a copy from before
+        // the await: one removed while the refresh was suspended (the engine's
+        // destructor removes its own) must not run.
+        RefreshListener listener;
+        {
+            std::lock_guard lock(mtx_);
+            listener = on_refresh_;
         }
         if (listener) listener();
     }
