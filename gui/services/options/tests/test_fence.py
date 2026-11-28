@@ -307,6 +307,8 @@ def test_the_engine_s_fence_is_read_from_its_metrics() -> None:
     assert not engine_guard.parse_fence(METRICS.replace("enabled 1", "enabled 0"), now=NOW).holds
     # The age is worked out from the refresh time: a stopped engine goes stale.
     assert not engine_guard.parse_fence(METRICS, now=NOW + 600).holds, "stale refresh"
+    # ... but a slow heartbeat is not a stopped engine (234 s seen on 2026-11-28).
+    assert engine_guard.parse_fence(METRICS, now=NOW + 250).holds, "a slow heartbeat"
     unreachable = engine_guard.fence_state(
         "http://localhost:1/metrics", fetch=lambda url: (_ for _ in ()).throw(OSError("refused"))
     )

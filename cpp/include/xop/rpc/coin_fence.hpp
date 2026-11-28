@@ -299,6 +299,20 @@ public:
         refresher_ = std::move(refresher);
     }
 
+    /// Called after every refresh attempt, good or failed, outside the lock.
+    /// [FENCE-AGE 2026-11-28] The engine republishes its fence gauges from
+    /// it: the wallet client refreshes the list before every coin-selecting
+    /// call, between heartbeats, and the options book reads the age of the
+    /// last refresh -- which, published only at a heartbeat's start, read
+    /// as two minutes old through a slow heartbeat.  A failure is seen at
+    /// once the same way.  An empty listener removes it.
+    using RefreshListener = std::function<void()>;
+    void set_on_refresh(RefreshListener listener)
+    {
+        std::lock_guard lock(mtx_);
+        on_refresh_ = std::move(listener);
+    }
+
     /// On: configured and (with `engine_fence: auto`) up.
     [[nodiscard]] bool enabled() const
     {
@@ -576,13 +590,22 @@ public:
         }
         if (!refresher) {
             mark_failed("no refresher installed");
-            co_return;
+        } else {
+            try {
+                update(co_await refresher());
+            } catch (const std::exception& e) {
+                mark_failed(e.what());
+            }
         }
-        try {
-            update(co_await refresher());
-        } catch (const std::exception& e) {
-            mark_failed(e.what());
+        // The listener as it stands AFTER the refresh, not a copy from before
+        // the await: one removed while the refresh was suspended (the engine's
+        // destructor removes its own) must not run.
+        RefreshListener listener;
+        {
+            std::lock_guard lock(mtx_);
+            listener = on_refresh_;
         }
+        if (listener) listener();
     }
 
     [[nodiscard]] Snapshot snapshot(Clock::time_point now = Clock::now()) const
@@ -642,6 +665,7 @@ private:
     bool                               enabled_{false};
     bool                               active_{true};
     std::chrono::seconds               max_age_{30};
+    RefreshListener                    on_refresh_;
     std::set<std::string>              puzzle_hashes_;
     std::vector<std::pair<std::string, std::string>> asset_of_;
     std::vector<FencedCoin>            coins_;

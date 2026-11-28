@@ -141,8 +141,13 @@ def engine_state(
 # -- [OPTIONS-FENCE] the engine's fence, read off its metrics endpoint ------------
 
 #: How old the engine's last refresh of its fence list may be for the book to
-#: act beside it. The engine refreshes at most every 30 seconds while it runs.
-FENCE_MAX_AGE_SECONDS = 120.0
+#: act beside it.  The engine's wallet client refreshes the list before every
+#: coin-selecting call -- it never spends with a list older than 30 seconds --
+#: and since 2026-11-28 publishes each refresh.  So this age bounds an engine
+#: whose loop has stalled, not the list it spends with.  Five minutes: on
+#: 2026-11-28 its heartbeats took 41 s at the median and up to 234 s, and at
+#: two minutes 68 of the day's listings were refused beside a working fence.
+FENCE_MAX_AGE_SECONDS = 300.0
 
 
 @dataclasses.dataclass(frozen=True)

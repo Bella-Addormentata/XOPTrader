@@ -20,6 +20,9 @@
 
 #include <boost/asio/co_spawn.hpp>
 #include <boost/asio/io_context.hpp>
+#include <boost/asio/redirect_error.hpp>
+#include <boost/asio/steady_timer.hpp>
+#include <boost/asio/use_awaitable.hpp>
 #include <boost/asio/use_future.hpp>
 
 namespace rpc = xop::rpc;
@@ -336,6 +339,72 @@ TEST(CoinFenceWiring, TheRefresherReadsStrictlyAndSendsGetAListReadJustNow)
     const std::string fx = member(src, "fence_exclusions");
     EXPECT_NE(fx.find("refresh_now()"), std::string::npos)
         << "non-offer spends cannot be checked afterwards: they need a list read just now";
+}
+
+TEST(CoinFenceState, EveryRefreshTellsItsListenerGoodOrFailed)
+{
+    // [FENCE-AGE 2026-11-28] The engine republishes its gauges from this, so
+    // the options book sees each refresh the wallet client makes between
+    // heartbeats, and a failure at once.
+    boost::asio::io_context ioc;
+    rpc::CoinFence fence;
+    fence.configure({kPuzzle}, std::chrono::seconds(30));
+    int told = 0;
+    bool fresh_when_told = false;
+    fence.set_on_refresh([&] {
+        ++told;
+        fresh_when_told = fence.snapshot().fresh;   // the lock is not held
+    });
+    bool fail = false;
+    fence.set_refresher([&fail]() -> boost::asio::awaitable<std::vector<rpc::FencedCoin>> {
+        if (fail) throw std::runtime_error("node down");
+        co_return std::vector<rpc::FencedCoin>{{"aa", kPuzzle, 5}};
+    });
+    auto run = [&](auto awaitable) {
+        auto done = boost::asio::co_spawn(ioc, std::move(awaitable), boost::asio::use_future);
+        ioc.restart();
+        ioc.run();
+        done.get();
+    };
+    run(fence.refresh_now());
+    EXPECT_EQ(told, 1);
+    EXPECT_TRUE(fresh_when_told);
+    run(fence.ensure_fresh());   // fresh: no refresh, nothing to tell
+    EXPECT_EQ(told, 1);
+    fail = true;
+    run(fence.refresh_now());
+    EXPECT_EQ(told, 2);
+    EXPECT_FALSE(fresh_when_told) << "a failed refresh is told too";
+    fence.set_on_refresh({});
+    run(fence.refresh_now());
+    EXPECT_EQ(told, 2) << "an empty listener is removed";
+}
+
+TEST(CoinFenceState, AListenerRemovedDuringARefreshIsNotCalled)
+{
+    // [review #266] The engine removes its listener (which holds `this`) in
+    // its destructor, possibly while the wallet client's refresh of the
+    // shared fence is suspended: the refresh must not call it on resuming.
+    boost::asio::io_context ioc;
+    rpc::CoinFence fence;
+    fence.configure({kPuzzle}, std::chrono::seconds(30));
+    int told = 0;
+    fence.set_on_refresh([&told] { ++told; });
+    boost::asio::steady_timer gate(ioc, boost::asio::steady_timer::time_point::max());
+    fence.set_refresher([&gate]() -> boost::asio::awaitable<std::vector<rpc::FencedCoin>> {
+        boost::system::error_code ec;
+        co_await gate.async_wait(boost::asio::redirect_error(boost::asio::use_awaitable, ec));
+        co_return std::vector<rpc::FencedCoin>{{"aa", kPuzzle, 5}};
+    });
+    auto done = boost::asio::co_spawn(ioc, fence.refresh_now(), boost::asio::use_future);
+    ioc.poll();                   // the refresh now waits on the gate
+    fence.set_on_refresh({});     // removed while it is suspended
+    gate.cancel();                // let it resume
+    ioc.restart();
+    ioc.run();
+    done.get();
+    EXPECT_EQ(told, 0) << "a listener removed during the refresh must not run";
+    EXPECT_TRUE(fence.snapshot().fresh);
 }
 
 TEST(CoinFenceState, RefreshNowIgnoresTheAgeAndRecordsTheWallClock)

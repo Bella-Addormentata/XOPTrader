@@ -1589,6 +1589,9 @@ void Engine::watchdog_loop()
 
 Engine::~Engine()
 {
+    // [FENCE-AGE] The fence's refresh listener holds `this`, and the wallet
+    // client shares the fence: drop it first.
+    if (coin_fence_) coin_fence_->set_on_refresh({});
     // [S31] Defensive: run() joins the watchdog, but a path that destroys the
     // Engine without reaching that join would leave a thread holding `this`.
     stop_watchdog();
@@ -4771,6 +4774,11 @@ void Engine::setup_coin_fence()
     coin_fence_ = std::make_shared<rpc::CoinFence>();
     coin_fence_->configure(hashes, std::chrono::seconds(30));
     coin_fence_->set_assets(asset_of);
+    // [FENCE-AGE 2026-11-28] Every refresh is published, not only the one at
+    // a heartbeat's start: the wallet client refreshes before each spend, and
+    // the options book acts beside the engine only while the published
+    // refresh is recent (gui/services/options/engine_guard.py).
+    coin_fence_->set_on_refresh([this] { publish_options_fence_metrics(); });
     coin_fence_->set_refresher(
         [node = full_node_, hashes]() -> asio::awaitable<std::vector<rpc::FencedCoin>> {
             if (!node) {
