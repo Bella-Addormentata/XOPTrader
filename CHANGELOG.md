@@ -7,6 +7,19 @@ Versioning follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Options: listings are no longer refused through a slow heartbeat
+
+- **The engine publishes every refresh of its fence list**, not only the one
+  at the start of a heartbeat. Its wallet client already refreshed the list
+  before every spend, but the options book saw only the heartbeat's refresh,
+  so through a slow heartbeat the fence looked two minutes old. On 2026-11-28
+  that refused 68 of the day's listings beside a working fence. A failed
+  refresh now shows at once, too.
+- **The book acts beside a fence refreshed up to five minutes ago** (was two).
+  The age only tells a stalled engine from a working one: the engine never
+  spends with a list older than 30 seconds. Its heartbeats took up to 234
+  seconds that day.
+
 ## [0.10.58] — 2026-11-24 — takes booked once they settle, Dexie rewards caught up, offers left in the wallet read at start, option contracts of 1, 10 and 100 XCH, and a tolerance for stale Dexie offers
 
 ### A take is booked when it settles, not when the wallet accepts it (#262)
