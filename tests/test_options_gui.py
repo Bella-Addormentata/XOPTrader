@@ -1218,3 +1218,17 @@ def test_only_options_that_do_not_load_are_a_problem(tmp_path):
     assert options_runner.disk_settings_problem(_config(tmp_path / "off", options=False)) == ""
     problem = options_runner.disk_settings_problem(_broken(tmp_path / "typo"))
     assert "contract_xch" in problem
+
+
+def test_a_value_the_parser_converts_itself_is_a_settings_problem(tmp_path, monkeypatch):
+    """[review #267] A ValueError from the parser's own int() is refused like an
+    OptionsConfigError, not raised past the page."""
+    path = _config(tmp_path)
+
+    def parse(root):
+        return int("typo")
+
+    monkeypatch.setattr(options_runner.config, "parse", parse)
+    with pytest.raises(options_runner.RunnerError, match="options config: invalid literal"):
+        options_runner.load_options(path)
+    assert "invalid literal" in options_runner.disk_settings_problem(path)

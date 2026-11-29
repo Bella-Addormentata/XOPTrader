@@ -2618,9 +2618,10 @@ class MainWindow(QMainWindow):
             self._config_watch.changed_on_disk.connect(self._on_config_changed_on_disk)
             settings = self._settings_widget
             if settings is not None and hasattr(settings, "config_saved"):
-                # A Save (or a Save to another file) moves the watch to the
-                # file just written; what it holds is this app's own.
-                settings.config_saved.connect(self._config_watch.watch)
+                # A Save to another file moves the watch there. [review #267]
+                # Told as a save, not a fresh look: what the file holds when
+                # the signal arrives may already be another program's write.
+                settings.config_saved.connect(self._config_watch.saved)
         # [review #267] Watched even while it is missing: one created or put
         # back outside the app is taken up when it appears.
         self._config_watch.watch(path)
@@ -2648,6 +2649,12 @@ class MainWindow(QMainWindow):
                 bridge.update_config_path(path)
             except Exception:  # noqa: BLE001 - the engine nudge below still goes
                 _log.exception("[CONFIG-WATCH] the bridge could not re-read %s", path)
+        # [review #267] As after a save: a config.yaml that appeared after a
+        # start without one gives the Wallet page's calculator its path.
+        try:
+            self._push_sizing_paths()
+        except Exception:  # noqa: BLE001 - advisory only
+            _log.exception("[CONFIG-WATCH] the sizing paths could not be updated")
         self._nudge_engine_config_reload(path)
         options_page = self._unwrap(getattr(self, "_options_widget", None))
         if options_page is not None and hasattr(options_page, "follow_disk_change"):

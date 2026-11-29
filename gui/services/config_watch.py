@@ -21,6 +21,7 @@ whole look -- and only if it parses to a mapping. A file that does not parse
 from __future__ import annotations
 
 import logging
+import os
 from pathlib import Path
 from typing import Any
 
@@ -34,6 +35,10 @@ _log = logging.getLogger(__name__)
 #: How often the file is looked at. A change is taken up one look after it
 #: settles, so 5-10 seconds after it is written.
 CHECK_INTERVAL_MS = 5000
+
+
+def _same_path(first: Path, second: Path) -> bool:
+    return os.path.normcase(os.path.abspath(first)) == os.path.normcase(os.path.abspath(second))
 
 
 def _stat(path: Path) -> tuple[int, int] | None:
@@ -80,6 +85,29 @@ class ConfigFileWatcher(QObject):
             self._digest = config_split.file_digest(self._path.read_bytes())
         except OSError:
             self._digest = None
+        if not self._timer.isActive():
+            self._timer.start()
+
+    def saved(self, path: Any) -> None:
+        """[review #267] This app saved *path* (Settings' ``config_saved``).
+
+        Not a fresh look at the file, as :meth:`watch` is: a write from
+        outside that landed after the save, before this slot ran, is still the
+        next look's to report. On the file already watched nothing changes --
+        the next look tells the save by the digest it recorded. A save to
+        another file moves the watch there, with that save's digest as the
+        last seen and the file looked at afresh.
+        """
+        if not path:
+            return
+        new = Path(str(path))
+        if self._path is not None and _same_path(new, self._path):
+            return
+        self._path = new
+        self._pending = None
+        self._refused = None
+        self._stat = None
+        self._digest, self._own_count = config_split.last_own_write(new)
         if not self._timer.isActive():
             self._timer.start()
 

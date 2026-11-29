@@ -5436,7 +5436,9 @@ class SettingsWidget(QWidget):
 
         try:
             options_config.parse(copy.deepcopy(root))
-        except options_config.OptionsConfigError as exc:
+        except (TypeError, ValueError) as exc:
+            # OptionsConfigError, and [review #267] the parser's own int()
+            # of a value such as chia.wallet_port: typo.
             problems.append(f"options: {exc}")
         rebalance = section("warp").get("rebalance")
         if isinstance(rebalance, dict) and rebalance.get("enabled"):
@@ -5447,7 +5449,7 @@ class SettingsWidget(QWidget):
                     {"rebalance": copy.deepcopy(rebalance)},
                     min_gas_wei=int(round(self._RELAY_GAS_FLOOR_ETH * 10 ** 18)),
                 )
-            except rb.RebalanceConfigError as exc:
+            except (TypeError, ValueError) as exc:  # RebalanceConfigError too
                 problems.append(f"warp.rebalance: {exc}")
         return problems
 

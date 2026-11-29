@@ -215,7 +215,8 @@ def test_a_save_the_files_changes_would_break_is_refused_and_writes_nothing(
     panel._soft_limit.setValue(0.7)
     warned: list[str] = []
     monkeypatch.setattr(
-        QMessageBox, "warning", staticmethod(lambda parent, title, text, *a, **k: warned.append(text))
+        QMessageBox, "warning",
+        staticmethod(lambda parent, title, text, *a, **k: warned.append(text)),
     )
     before = cfg_path.read_bytes()
 
@@ -236,7 +237,9 @@ def test_a_save_the_files_changes_would_break_is_refused_and_writes_nothing(
 def test_a_problem_the_file_already_had_does_not_block_a_save(panel, cfg_path):
     panel.load_config(str(cfg_path))
     # Outside alone: soft above hard. Not this save's doing, so not its to refuse.
-    _edit_outside(cfg_path, lambda root: root["risk"].update(soft_limit_pct=0.9, hard_limit_pct=0.7))
+    _edit_outside(
+        cfg_path, lambda root: root["risk"].update(soft_limit_pct=0.9, hard_limit_pct=0.7)
+    )
     panel._wl_port.setValue(19256)
     assert panel.save_config(str(cfg_path)) is True
     assert _on_disk(cfg_path)["risk"]["hard_limit_pct"] == 0.7
@@ -262,3 +265,32 @@ def test_a_file_that_appears_is_shown_on_a_page_that_had_none(panel, cfg_path):
     assert panel.take_up_disk_change(str(cfg_path)) is True
     assert Path(panel._config_path) == cfg_path.resolve()
     assert "appeared outside this page" in panel._last_saved_label.text()
+
+
+def test_a_value_the_options_parser_cannot_convert_is_a_problem_not_a_crash(
+    panel, cfg_path, monkeypatch
+):
+    """[review #267] The options parser converts some values with int() itself
+    (chia.wallet_port, for a dedicated wallet on this host): a ValueError there
+    is a problem like any other, so a save that corrected it still goes."""
+    from gui.services.options import config as options_config
+
+    real_parse = options_config.parse
+
+    def parse(root):
+        int((root.get("chia") or {}).get("wallet_port", 9256))
+        return real_parse(root)
+
+    monkeypatch.setattr(options_config, "parse", parse)
+    panel.load_config(str(cfg_path))
+
+    def outside(root):
+        root["chia"]["wallet_port"] = "typo"
+        root["chia"]["wallet_host"] = "127.0.0.1"
+
+    _edit_outside(cfg_path, outside)
+    assert any(p.startswith("options: ") for p in panel._config_problems(_on_disk(cfg_path)))
+    panel._wl_port.setValue(19256)  # the page corrects the port
+    assert panel.save_config(str(cfg_path)) is True
+    saved = _on_disk(cfg_path)["chia"]
+    assert (saved["wallet_port"], saved["wallet_host"]) == (19256, "127.0.0.1")

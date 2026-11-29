@@ -178,7 +178,9 @@ def load_options(config_path: Path) -> config.OptionsConfig:
                 "options are not set up: options.enabled is not true in config.yaml"
             )
         return config.resolve_database_path(parsed, config_path)
-    except config.OptionsConfigError as exc:
+    except (TypeError, ValueError) as exc:
+        # OptionsConfigError, and [review #267] a value the parser converts
+        # with int() itself (chia.wallet_port: typo): refused the same way.
         raise RunnerError(f"options config: {exc}") from exc
 
 

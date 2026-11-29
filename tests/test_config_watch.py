@@ -203,6 +203,9 @@ class _Window(QObject):
     def _nudge_engine_config_reload(self, path: str) -> None:
         self.calls.append(("engine", path))
 
+    def _push_sizing_paths(self) -> None:
+        self.calls.append(("sizing",))
+
     def _on_config_changed_on_disk(self, path: str) -> None:
         self.calls.append(("changed", path))
 
@@ -236,7 +239,9 @@ def test_an_outside_edit_is_taken_up_like_a_settings_save(qapp, tmp_path) -> Non
 
     assert settings.calls == [("settings", str(path))]
     assert bridge.calls == [("bridge", str(path))]
-    assert window.calls == [("engine", str(path))], "the engine is asked to re-read the file"
+    # [review #267] The Wallet page's calculator follows the file too, before
+    # the engine is asked to re-read it.
+    assert window.calls == [("sizing",), ("engine", str(path))]
     assert options.calls == [("options", path)]
 
 
@@ -264,11 +269,19 @@ def test_the_window_watches_its_config_and_not_its_own_saves(qapp, tmp_path) -> 
         watcher.check()
         assert window.calls == [("changed", str(path))], "a save is not an outside edit"
 
-        # Settings saved to another file: the watch follows it.
+        # Settings saved to another file: the watch follows it, and knows the
+        # save there as the app's own.
         other = tmp_path / "other.yaml"
         config_split.dump_preserving(other, {"chia": {}})
         settings.config_saved.emit(str(other))
         assert watcher.path == other
+        watcher.check()
+        watcher.check()
+        assert window.calls == [("changed", str(path))]
+        _edit(other, "chia:\n  wallet_port: 4444\n")
+        watcher.check()
+        watcher.check()
+        assert window.calls == [("changed", str(path)), ("changed", str(other))]
 
         # set_bridge again (a new bridge) keeps the one watcher.
         MainWindow._start_config_watch(window, _Bridge(path))
@@ -312,7 +325,9 @@ def test_an_own_write_overtaken_by_an_outside_edit_is_not_mistaken_for_one_later
     assert seen == [str(path), str(path)]
 
 
-def test_an_outside_write_right_after_the_apps_own_is_not_taken_for_it(watched, monkeypatch) -> None:
+def test_an_outside_write_right_after_the_apps_own_is_not_taken_for_it(
+    watched, monkeypatch
+) -> None:
     """[review #267] The app records what it staged, not the file read back after."""
     path, watcher, seen = watched
     real_replace = os.replace
@@ -342,6 +357,28 @@ def test_a_config_missing_at_start_is_watched_for(qapp, tmp_path) -> None:
         assert watcher.path == path
         watcher.check()
         _edit(path, "chia:\n  wallet_port: 9256\n")
+        watcher.check()
+        watcher.check()
+        assert window.calls == [("changed", str(path))]
+    finally:
+        watcher.stop()
+
+
+def test_an_outside_write_before_the_saves_signal_arrives_is_still_reported(qapp, tmp_path) -> None:
+    """[review #267] A save is told by the digest it recorded, not by whatever
+    the file holds when Settings' signal reaches the watch."""
+    from gui.widgets.main_window import MainWindow
+
+    path = tmp_path / "config.yaml"
+    path.write_text("chia:\n  wallet_port: 9256\n", encoding="utf-8")
+    settings = _SettingsPage()
+    window = _Window(settings, _Bridge(path), _OptionsPage())
+    MainWindow._start_config_watch(window, window._bridge)
+    watcher = window._config_watch
+    try:
+        config_split.dump_preserving(path, {"chia": {"wallet_port": 19256}})  # the save
+        _edit(path, "chia:\n  wallet_port: 7777\n")  # another program, before the signal
+        settings.config_saved.emit(str(path))
         watcher.check()
         watcher.check()
         assert window.calls == [("changed", str(path))]
