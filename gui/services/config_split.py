@@ -76,12 +76,14 @@ def last_own_write(path: Path) -> tuple[str | None, int]:
         return _own_writes.get(_own_key(path), (None, 0))
 
 
-def _note_own_write(path: Path) -> None:
+def _note_own_write(path: Path, digest: str) -> None:
+    """Record *digest*, of the bytes this process just put at *path*.
+
+    [review #267] Taken from the staged file before it replaced *path*: the
+    destination read back afterwards could already hold another process's
+    write, which would then pass for this one's.
+    """
     global _own_writes_count
-    try:
-        digest = file_digest(path.read_bytes())
-    except OSError:  # pragma: no cover -- the write itself just succeeded
-        return
     with _own_writes_guard:
         _own_writes_count += 1
         _own_writes[_own_key(path)] = (digest, _own_writes_count)
@@ -141,6 +143,7 @@ def _atomic_write_text(path: Path, text: str, *, newline: str) -> None:
                 fh.write(text)
                 fh.flush()
                 os.fsync(fh.fileno())
+            staged = file_digest(tmp.read_bytes())
             # [RELOAD] The engine re-reads config.yaml within a heartbeat
             # of every save; on Windows its open read handle makes this
             # os.replace raise PermissionError. The read lasts
@@ -153,7 +156,7 @@ def _atomic_write_text(path: Path, text: str, *, newline: str) -> None:
                     if _attempt == 2:
                         raise
                     time.sleep(0.1)
-            _note_own_write(path)
+            _note_own_write(path, staged)
         finally:
             try:
                 if tmp.exists():

@@ -198,3 +198,67 @@ def test_a_file_that_does_not_load_leaves_the_page_as_it_is(panel, cfg_path):
     cfg_path.write_text("chia: [1, 2\n", encoding="utf-8")
     assert panel.reload_from_disk() is False
     assert panel._wl_port.value() == 9256
+
+
+# --------------------------------------------------------------------------- #
+# [review #267]
+# --------------------------------------------------------------------------- #
+
+
+def test_a_save_the_files_changes_would_break_is_refused_and_writes_nothing(
+    panel, cfg_path, monkeypatch
+):
+    # The example has risk limits 0.6 / 0.8. Outside: hard 0.65. Here: soft 0.7.
+    # Each passes alone; together the engine would refuse 0.7 / 0.65.
+    panel.load_config(str(cfg_path))
+    _edit_outside(cfg_path, lambda root: root["risk"].__setitem__("hard_limit_pct", 0.65))
+    panel._soft_limit.setValue(0.7)
+    warned: list[str] = []
+    monkeypatch.setattr(
+        QMessageBox, "warning", staticmethod(lambda parent, title, text, *a, **k: warned.append(text))
+    )
+    before = cfg_path.read_bytes()
+
+    assert panel.save_config(str(cfg_path)) is False
+
+    assert cfg_path.read_bytes() == before, "nothing was written"
+    assert len(warned) == 1 and "risk.soft_limit_pct (0.7)" in warned[0]
+    assert "risk.hard_limit_pct" in warned[0]
+    assert panel._dirty and panel._soft_limit.value() == pytest.approx(0.7), "the edit stays"
+
+    # Edited to fit, the save goes through with both.
+    panel._soft_limit.setValue(0.6)
+    assert panel.save_config(str(cfg_path)) is True
+    risk = _on_disk(cfg_path)["risk"]
+    assert (risk["soft_limit_pct"], risk["hard_limit_pct"]) == (pytest.approx(0.6), 0.65)
+
+
+def test_a_problem_the_file_already_had_does_not_block_a_save(panel, cfg_path):
+    panel.load_config(str(cfg_path))
+    # Outside alone: soft above hard. Not this save's doing, so not its to refuse.
+    _edit_outside(cfg_path, lambda root: root["risk"].update(soft_limit_pct=0.9, hard_limit_pct=0.7))
+    panel._wl_port.setValue(19256)
+    assert panel.save_config(str(cfg_path)) is True
+    assert _on_disk(cfg_path)["risk"]["hard_limit_pct"] == 0.7
+
+
+def test_an_outside_value_the_page_cannot_show_leaves_it_as_it_was(panel, cfg_path):
+    panel.load_config(str(cfg_path))
+
+    def outside(root):
+        root["chia"]["wallet_host"] = "127.0.0.1"  # shown before the port...
+        root["chia"]["wallet_port"] = "typo"  # ...stops the page part way
+
+    _edit_outside(cfg_path, outside)
+    assert panel.take_up_disk_change(str(cfg_path)) is False
+    assert panel._wl_host.text() == "localhost", "put back, not half shown"
+    assert panel._wl_port.value() == 9256
+    assert not panel._dirty
+    assert panel._clean_snapshot["chia"]["wallet_port"] == 9256
+
+
+def test_a_file_that_appears_is_shown_on_a_page_that_had_none(panel, cfg_path):
+    assert panel._config_path is None
+    assert panel.take_up_disk_change(str(cfg_path)) is True
+    assert Path(panel._config_path) == cfg_path.resolve()
+    assert "appeared outside this page" in panel._last_saved_label.text()

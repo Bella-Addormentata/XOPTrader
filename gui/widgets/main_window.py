@@ -2621,7 +2621,9 @@ class MainWindow(QMainWindow):
                 # A Save (or a Save to another file) moves the watch to the
                 # file just written; what it holds is this app's own.
                 settings.config_saved.connect(self._config_watch.watch)
-        self._config_watch.watch(path if path is not None and path.is_file() else None)
+        # [review #267] Watched even while it is missing: one created or put
+        # back outside the app is taken up when it appears.
+        self._config_watch.watch(path)
 
     def _on_config_changed_on_disk(self, path: str) -> None:
         """[CONFIG-WATCH] config.yaml was edited outside the app: take it up as a Settings save.

@@ -310,3 +310,40 @@ def test_an_own_write_overtaken_by_an_outside_edit_is_not_mistaken_for_one_later
     watcher.check()
     watcher.check()
     assert seen == [str(path), str(path)]
+
+
+def test_an_outside_write_right_after_the_apps_own_is_not_taken_for_it(watched, monkeypatch) -> None:
+    """[review #267] The app records what it staged, not the file read back after."""
+    path, watcher, seen = watched
+    real_replace = os.replace
+
+    def replace_then_someone_else_writes(src, dst):
+        real_replace(src, dst)
+        if Path(dst) == path:
+            Path(dst).write_bytes(b"chia:\n  wallet_port: 7777\n")
+
+    monkeypatch.setattr(config_split.os, "replace", replace_then_someone_else_writes)
+    config_split.dump_preserving(path, {"chia": {"wallet_port": 19256}})
+    monkeypatch.setattr(config_split.os, "replace", real_replace)
+    watcher.check()
+    watcher.check()
+    assert seen == [str(path)], "the other write is an outside edit"
+
+
+def test_a_config_missing_at_start_is_watched_for(qapp, tmp_path) -> None:
+    """[review #267] Created or put back outside the app, it is taken up when it appears."""
+    from gui.widgets.main_window import MainWindow
+
+    path = tmp_path / "config.yaml"
+    window = _Window(_SettingsPage(), _Bridge(path), _OptionsPage())
+    MainWindow._start_config_watch(window, window._bridge)
+    watcher = window._config_watch
+    try:
+        assert watcher.path == path
+        watcher.check()
+        _edit(path, "chia:\n  wallet_port: 9256\n")
+        watcher.check()
+        watcher.check()
+        assert window.calls == [("changed", str(path))]
+    finally:
+        watcher.stop()

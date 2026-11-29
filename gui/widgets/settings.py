@@ -5249,8 +5249,15 @@ class SettingsWidget(QWidget):
         setting, and Reset shows the file. True when the page now shows the
         file.
         """
+        stamp = datetime.datetime.now().strftime("%H:%M:%S")
         if not self._config_path:
-            return False
+            # [review #267] No file loaded (a first run): one that appears is
+            # shown, unless the page is being filled in.
+            if self._dirty or not self._load_config(path, quiet=True):
+                return False
+            self._last_saved_label.setText(
+                f"Loaded at {stamp}: config.yaml appeared outside this page")
+            return True
         try:
             same = (Path(path).expanduser().resolve()
                     == Path(self._config_path).expanduser().resolve())
@@ -5258,7 +5265,6 @@ class SettingsWidget(QWidget):
             same = False
         if not same:
             return False
-        stamp = datetime.datetime.now().strftime("%H:%M:%S")
         if self._dirty:
             self._disk_changed_under_edits = True
             self._last_saved_label.setText(
@@ -5328,8 +5334,31 @@ class SettingsWidget(QWidget):
             except Exception as exc:
                 log.warning("Failed to merge secrets.yaml into settings: %s", exc)
 
+        # [review #267] A file that parses can still hold a value the page
+        # cannot show (``wallet_port: typo``), and populating stops part way.
+        # A quiet reload puts the page back as it was and reports False, so
+        # no mix of old and new values passes for clean.
+        shown_before: dict[str, Any] | None = None
+        if quiet:
+            from gui.services.config_split import deep_merge  # noqa: WPS433
+
+            shown_before = copy.deepcopy(self._clean_snapshot or {})
+            deep_merge(shown_before, self._collect_config_dict())
+        loaded_before = self._config_path
         self._config_path = str(resolved)
-        self._populate_from_dict(raw)
+        try:
+            self._populate_from_dict(raw)
+        except Exception as exc:  # noqa: BLE001 - any value the page cannot show
+            if not quiet:
+                raise
+            log.warning("Settings: %s holds a value this page cannot show (%s); "
+                        "the page keeps what it showed", resolved, exc)
+            self._config_path = loaded_before
+            try:
+                self._populate_from_dict(shown_before or {})
+            except Exception:  # noqa: BLE001 - logged; the page stays as it is
+                log.exception("Settings: the page could not be put back as it was")
+            return False
         self._warn_legacy_ratio_mirrors(resolved, raw.get("pairs"))
 
         # Snapshot for reset.
@@ -5363,6 +5392,64 @@ class SettingsWidget(QWidget):
             except ValueError:
                 pass  # malformed: _validate names it, and there is no value to compare
         return form
+
+    def _config_problems(self, root: dict[str, Any]) -> list[str]:
+        """[review #267] What the page's own checks refuse in *root*, a whole config.
+
+        The dictionary half of _validate, for a save that merged in changes
+        made outside the page: the page checked its own values, not those
+        values beside the file's. Hosts, the risk limits' order, the tier
+        sizes, and the options book's and the warp rebalancer's own parsers.
+        """
+        problems: list[str] = []
+
+        def section(name: str) -> dict[str, Any]:
+            value = root.get(name)
+            return value if isinstance(value, dict) else {}
+
+        chia, dexie, risk, strategy = (
+            section(name) for name in ("chia", "dexie", "risk", "strategy"))
+        for where, value in (("chia.full_node_host", chia.get("full_node_host")),
+                             ("chia.wallet_host", chia.get("wallet_host")),
+                             ("dexie.api_base", dexie.get("api_base"))):
+            if value is not None and not str(value).strip():
+                problems.append(f"{where} is blank")
+        soft, hard = risk.get("soft_limit_pct"), risk.get("hard_limit_pct")
+        if soft is not None and hard is not None:
+            try:
+                if not float(soft) < float(hard):
+                    problems.append(f"risk.soft_limit_pct ({soft}) must be below "
+                                    f"risk.hard_limit_pct ({hard})")
+            except (TypeError, ValueError):
+                problems.append(f"risk.soft_limit_pct and hard_limit_pct must be "
+                                f"numbers (got {soft!r}, {hard!r})")
+        sizes = strategy.get("tier_size_pct")
+        if isinstance(sizes, list) and sizes:
+            try:
+                total = sum(float(size) for size in sizes)
+            except (TypeError, ValueError):
+                problems.append("strategy.tier_size_pct holds a value that is not a number")
+            else:
+                if abs(total - 1.0) >= 0.005:
+                    problems.append(f"strategy.tier_size_pct sums to {total:.4f}, not 1.0")
+        from gui.services.options import config as options_config  # noqa: WPS433
+
+        try:
+            options_config.parse(copy.deepcopy(root))
+        except options_config.OptionsConfigError as exc:
+            problems.append(f"options: {exc}")
+        rebalance = section("warp").get("rebalance")
+        if isinstance(rebalance, dict) and rebalance.get("enabled"):
+            from gui.services.warp import rebalance as rb  # noqa: WPS433
+
+            try:
+                rb.parse_rebalance_config(
+                    {"rebalance": copy.deepcopy(rebalance)},
+                    min_gas_wei=int(round(self._RELAY_GAS_FLOOR_ETH * 10 ** 18)),
+                )
+            except rb.RebalanceConfigError as exc:
+                problems.append(f"warp.rebalance: {exc}")
+        return problems
 
     def _read_disk_merged(self) -> dict[str, Any] | None:
         """[CONFIG-WATCH] config.yaml with secrets.yaml over it, as they are NOW.
@@ -5493,8 +5580,12 @@ class SettingsWidget(QWidget):
         # etc.) survive a Save.  Without this merge, every Save would
         # silently drop dozens of fields.
         from gui.services.config_merge import (  # noqa: WPS433
+            MISSING,
+            del_at,
             dotted,
+            get_at,
             keep_outside_edits,
+            set_at,
         )
         from gui.services.config_split import (  # noqa: WPS433
             deep_merge,
@@ -5514,6 +5605,7 @@ class SettingsWidget(QWidget):
             == Path(self._config_path).expanduser().resolve()
         )
         kept_outside: list[Any] = []
+        page_view = copy.deepcopy(cfg)  # what the page shows: its edits on what it read
         on_disk = (self._read_disk_merged()
                    if same_file and self._clean_snapshot else None)
         if on_disk is not None:
@@ -5531,6 +5623,30 @@ class SettingsWidget(QWidget):
                 log.warning("Settings save: %s was changed in config.yaml "
                             "outside this page, and this page's edit replaces "
                             "it", dotted(path))
+        if kept_outside:
+            # [review #267] _validate checked the page's values; the file's,
+            # kept beside them, may not fit (a soft limit edited here above a
+            # hard limit lowered in the file). Refuse what only the two
+            # together break: a problem the file or the page has alone is
+            # not this save's.
+            known = (set(self._config_problems(on_disk or {}))
+                     | set(self._config_problems(page_view)))
+            clashes = [problem for problem in self._config_problems(cfg)
+                       if problem not in known]
+            if clashes:
+                changed = ", ".join(dotted(path) for path in kept_outside[:8])
+                QMessageBox.warning(
+                    self,
+                    "Settings and config.yaml disagree",
+                    "config.yaml was changed outside this page since it loaded "
+                    f"({changed}), and with your edits here it would not pass:\n\n"
+                    + "\n".join(f"  - {problem}" for problem in clashes)
+                    + "\n\nNothing was saved. Change the settings here so they "
+                    "fit with the file, or Reset to see the file as it is now.",
+                )
+                log.warning("Settings save refused: with config.yaml as changed "
+                            "outside this page: %s", "; ".join(clashes))
+                return False
         if "options" in cfg_edits and isinstance(cfg.get("options"), dict):
             # [OPTIONS] A target from the limits and a blank limit are absences.
             OptionsSettingsSection.finish(cfg["options"])
@@ -5672,6 +5788,17 @@ class SettingsWidget(QWidget):
                 "to config.yaml outside this page)"
             )
         else:
+            if kept_outside:
+                # [review #267] The file as saved would not show here: the page
+                # goes on showing what it showed, and its snapshot says so, so
+                # the next save tells the outside changes from it again instead
+                # of writing the page's values over them.
+                for path in kept_outside:
+                    value = get_at(page_view, path)
+                    if value is MISSING:
+                        del_at(self._clean_snapshot, path)
+                    else:
+                        set_at(self._clean_snapshot, path, copy.deepcopy(value))
             self._form_baseline = self._form_for_diff()
 
         self.config_saved.emit(str(resolved))

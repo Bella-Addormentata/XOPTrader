@@ -1187,10 +1187,14 @@ def test_an_outside_edit_whose_options_do_not_load_leaves_the_book_running(
         assert runner.mode is Mode.LIVE
         assert "do not load" in page._held.text()
         assert "contract_xch" in page._held.text()
+        page.refresh()  # [review #267] still said after the page's next refresh
+        assert "do not load" in page._held.text()
 
-        # Fixed: taken up as any save.
+        # Fixed: taken up as any save, and no longer said.
         page.follow_disk_change(_config(tmp_path))
         assert runner.stops == 1 and runner.starts == [Mode.LIVE, Mode.LIVE]
+        page.refresh()
+        assert "do not load" not in page._held.text()
     finally:
         _close(page, app)
 
