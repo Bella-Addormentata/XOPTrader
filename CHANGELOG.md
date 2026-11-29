@@ -27,6 +27,16 @@ Versioning follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   and the Options page says why. The app's own writes (Settings, the Wallet
   tab's Apply) are not mistaken for outside edits.
 
+### No more console windows flashing up from the GUI
+
+- **The console programs the GUI starts get no window.** The options book
+  checks that the engine is stopped before every listing it signs, and on
+  Windows one of its checks runs `tasklist`. Started from the windowed GUI,
+  each one opened a console window for a moment (a Windows Terminal window on
+  Windows 11): on 2026-11-28 one flashed up about every 5 seconds. The same
+  goes for the startup scans (`powershell`) and `chia keys show`. A test now
+  checks that every console program the GUI starts is started without one.
+
 ### Options: listings are no longer refused through a slow heartbeat
 
 - **The engine publishes every refresh of its fence list**, not only the one

@@ -22,6 +22,7 @@ from typing import Callable, Final, Iterable, Optional
 from gui import shutdown_flag, stop_offers
 from gui.app import XOPTraderApp
 from gui.services.engine_bridge import EngineBridge
+from gui.services.no_window import no_window
 from gui.utils import (
     bundle_dir,
     default_config_path,
@@ -362,6 +363,7 @@ def _scan_python_gui_pids_win32(protected_pids: set[int]) -> list[int]:
             capture_output=True,
             text=True,
             timeout=10,
+            **no_window(),
         )
         if result.returncode == 0 and result.stdout.strip():
             import json
@@ -398,6 +400,7 @@ def _scan_processes_by_name_win32(
             capture_output=True,
             text=True,
             timeout=10,
+            **no_window(),
         )
         if result.returncode == 0 and result.stdout.strip():
             import json
@@ -1033,6 +1036,7 @@ def _detect_wallet_fingerprint(chia_root: Optional[Path] = None) -> Optional[int
             capture_output=True,
             text=True,
             timeout=5,
+            **no_window(),
         )
         for line in result.stdout.splitlines():
             if "Fingerprint" in line:
