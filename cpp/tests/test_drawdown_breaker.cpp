@@ -814,11 +814,18 @@ const char* const kStep13 = "void Engine::step_check_alerts(BlockHeight block_he
 TEST(S27LiftWiring, EveryPeakDiscardMarksTheReanchorPending)
 {
     using namespace s27_scan;
-    const std::string all = squeeze(read_engine_cpp());
-    const std::size_t discards = count_of(all, "peak_equity_hwm_usd_ = 0.0;");
-    EXPECT_EQ(discards, 5u);
-    EXPECT_EQ(count_of(all, "peak_equity_hwm_usd_ = 0.0; flow_reanchor_pending_ = true;"),
-              discards);
+    const std::string raw = read_engine_cpp();
+    const std::string all = squeeze(raw);
+    // [review] One helper does both; every discard site calls it.
+    EXPECT_EQ(count_of(all, "peak_equity_hwm_usd_ = 0.0;"), 1u)
+        << "a discard outside discard_peak_for_flow() would skip the re-anchor";
+    const std::string helper = function_body(raw, "void Engine::discard_peak_for_flow()");
+    ASSERT_FALSE(helper.empty());
+    EXPECT_NE(position_of(helper,
+                  "peak_equity_hwm_usd_ = 0.0; flow_reanchor_pending_ = true;"),
+              npos);
+    EXPECT_EQ(count_of(all, "discard_peak_for_flow();"), 5u)
+        << "the two bridge scans, the two options-ingest paths, Step 11";
 }
 
 TEST(S27LiftWiring, TheReanchorRunsBeforeEachFailClosedCheck)
@@ -913,6 +920,14 @@ TEST(S27LiftWiring, TheLiftNeedsALivePriceAndKeepsTheLossWindow)
     EXPECT_NE(position_of(step,
                   "unvaluable_now, valuation_any_live_, peak_equity_hwm_usd_, dd_now,"),
               npos);
+    // [review] A declared par is not a live price.
+    const std::string value = function_body(read_engine_cpp(),
+        "double Engine::compute_portfolio_equity_usd(BlockHeight current_block)");
+    ASSERT_FALSE(value.empty());
+    EXPECT_NE(position_of(value,
+                  "if (!declared_usd_par(rec.asset_id)) { ++live_market_count; }"),
+              npos);
+    EXPECT_NE(position_of(value, "valuation_any_live_ = (live_market_count > 0);"), npos);
     // Nothing after the lift restarts the rolling window.
     const std::string tail = step.substr(lift);
     EXPECT_EQ(count_of(tail, "pnl_window_usd_.clear();"), 0u);

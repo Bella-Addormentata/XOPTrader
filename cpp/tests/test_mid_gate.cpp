@@ -777,6 +777,29 @@ TEST(MidGateIngestTest, AQuietBookMustSitNearItsAnchorNotJustInsideTheGatesBand)
     EXPECT_TRUE(near_feed.mid_valuation_grade(pair));
 }
 
+TEST(MidGateIngestTest, AZeroQuietBookAllowanceDeniesEvenABookOnItsAnchor) {
+    // [review] 0 is documented as "deny every quiet book": a book whose mid
+    // sits exactly on the anchor must not slip through `<=`.
+    auto cfg = gate_cfg();
+    cfg.set_valuation_quiet_book_for("BYC/wUSDC.b");
+    cfg.valuation_quiet_book_max_anchor_dev_bps = 0.0;
+    State state;
+    MarketDataFeed feed(cfg, state);
+    const std::string pair = "BYC/wUSDC.b";
+
+    feed.ingest_block_height(100);
+    feed.ingest_reference_anchor(pair, 0.0, /*peg_target=*/1.0);
+    const std::vector<CompetingOffer> on_peg{
+        mk_offer("b1", Side::Bid, 0.995, 5'000'000),
+        mk_offer("a1", Side::Ask, 1.005, 5'000'000),
+    };
+    for (int i = 0; i < 62; ++i) {
+        feed.ingest_competing_offers(pair, on_peg, {}, 1'000, 1'000);
+    }
+    feed.refresh({pair});
+    EXPECT_FALSE(feed.mid_valuation_grade(pair));
+}
+
 TEST(MidGateIngestTest, TheQuietBookOptInIsThePairsOwn) {
     auto cfg = gate_cfg();
     cfg.set_valuation_quiet_book_for("XCH/DBX");   // another pair

@@ -2740,6 +2740,15 @@ private:
     /// mid-run flow's may not for hours, and a zero peak pauses the engine.
     bool flow_reanchor_pending_{false};
 
+    /// [S27-LIFT review] Every restart-semantics discard of the drawdown
+    /// peak goes through here, so none can forget flow_reanchor_pending_.
+    void discard_peak_for_flow();
+
+    /// [S27-LIFT review] Clear the shared breaker latch and every owner flag
+    /// with it (window_loss_latched_, unvaluable_latched_ and its streak):
+    /// the window cooldown, the unvaluable-book lift and the operator Resume.
+    void clear_breaker_latch();
+
     /// [S27-LIFT] Seed the peak after a booked flow, when
     /// risk::flow_reanchor_may_seed allows; clears flow_reanchor_pending_
     /// once a peak exists. `where` names the call site for the log.
@@ -2747,7 +2756,9 @@ private:
 
     /// [S27-LIFT review] Set by compute_portfolio_equity_usd on heartbeat
     /// calls, beside valuation_degraded_: at least one held asset had a LIVE
-    /// price (not a carry) on the last valuation; a held asset with a
+    /// MARKET price (not a carry, and not its own declared par, which
+    /// asset_usd_pseudo_price returns every heartbeat) on the last valuation;
+    /// a held asset with a
     /// pricing route has NEVER been valued (it counts $0); and the USD value
     /// of held assets riding a carry past its TTL. The first two gate the
     /// flow re-anchor and the unvaluable-book lift; the third is logged at a

@@ -369,10 +369,14 @@ struct UnvaluableLiftDecision {
 /// rolling window -- revokes that ownership, as it revokes the window's, so
 /// this can never resume out from under one of them. And only after
 /// kUnvaluableLiftStreak consecutive heartbeats on which the book is valued:
-/// a LIVE price for at least one held asset (`valued_live` -- a carry still
-/// inside its TTL is not enough [review]), not unvaluable (`unvaluable_now`,
-/// so a peak), the drawdown under its threshold, and the rolling window not
-/// breached.
+/// a LIVE market price for at least one held asset (`valued_live` -- a carry
+/// still inside its TTL, or an asset's own declared par, is not enough
+/// [review]), not unvaluable (`unvaluable_now`, so a peak), the drawdown
+/// under its threshold, and the rolling window not breached. That window is
+/// only as live as it is for any trading: after a booked flow it restarts
+/// once State has caught up with the flow, and until then it cannot breach;
+/// the max-drawdown breaker, against the re-anchored peak, is what guards
+/// that stretch.
 ///
 /// `lift_streak` is the engine's persistent counter, updated in place.
 [[nodiscard]] inline UnvaluableLiftDecision evaluate_unvaluable_lift(

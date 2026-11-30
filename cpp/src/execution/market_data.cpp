@@ -1782,10 +1782,12 @@ void MarketDataFeed::apply_mid_gate(PairState& ps, const MarketDataConfig& cfg)
     //     this and never wired to a consumer until now.
     const bool book_moving =
         ps.dex_print_age <= kMaxConfirmingPrintAge;
-    const bool book_live = ps.bbo_from_filtered_book
+    // [QUIET-BOOK review] PROVENANCE and RECENCY on their own, shared with
+    // the quiet-book path below.
+    const bool book_fetched_fresh = ps.bbo_from_filtered_book
         && ps.ob_updated_at != Timestamp{}
-        && now - ps.ob_updated_at <= cfg.stale_threshold
-        && book_moving;
+        && now - ps.ob_updated_at <= cfg.stale_threshold;
+    const bool book_live = book_fetched_fresh && book_moving;
     // Confirming a gate rejection accepts either screening; marking
     // equity requires the independent one (see the PairState note).
     const bool dex_fresh       = book_live && ps.bbo_filter_had_anchor;
@@ -2086,14 +2088,19 @@ void MarketDataFeed::apply_mid_gate(PairState& ps, const MarketDataConfig& cfg)
     // valuation_quiet_book_max_anchor_dev_bps of the one the gate chose (it
     // never reads the pair's own book). The gate's band is wide by design,
     // and a stuck listing would otherwise mark equity anywhere inside it.
-    const bool quiet_book_near_anchor = ps.mid_price > 0.0
+    //
+    // [review] Measured on the BOOK's own mid, not the published one, which
+    // compute_mid may blend with the very leg the gate chose as anchor; and
+    // 0 denies every quiet book, as documented.
+    const double quiet_book_mid = book_two_sided
+        ? (ps.dex_best_bid + ps.dex_best_ask) / 2.0 : 0.0;
+    const bool quiet_book_near_anchor = quiet_book_mid > 0.0
         && anchor.value > 0.0 && std::isfinite(anchor.value)
-        && std::abs(std::log(ps.mid_price / anchor.value)) * 10000.0
+        && cfg.valuation_quiet_book_max_anchor_dev_bps > 0.0
+        && std::abs(std::log(quiet_book_mid / anchor.value)) * 10000.0
                <= cfg.valuation_quiet_book_max_anchor_dev_bps;
     const bool quiet_book_grade = cfg.valuation_quiet_book_for(ps.pair_name)
-        && ps.bbo_from_filtered_book
-        && ps.ob_updated_at != Timestamp{}
-        && now - ps.ob_updated_at <= cfg.stale_threshold
+        && book_fetched_fresh
         && ps.bbo_filter_had_independent_anchor
         && quiet_book_near_anchor;
     const bool graded_base = ps.mid_price > 0.0
