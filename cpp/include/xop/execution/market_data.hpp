@@ -554,6 +554,28 @@ struct MarketDataConfig {
                    ? book_side_agree_max_spread_bps
                    : it->second;
     }
+
+    /// [QUIET-BOOK 2026-11-29] Pairs whose QUIET book may still mark equity
+    /// (PairConfig::valuation_quiet_book), keyed by name. Shared, not copied,
+    /// for the same reason as the map above; null means "none".
+    std::shared_ptr<const std::unordered_set<std::string>> valuation_quiet_book_pairs;
+
+    /// Record one pair as opted in. Copy-on-write, as above.
+    void set_valuation_quiet_book_for(const std::string& pair_name)
+    {
+        auto next = valuation_quiet_book_pairs
+            ? std::make_shared<std::unordered_set<std::string>>(*valuation_quiet_book_pairs)
+            : std::make_shared<std::unordered_set<std::string>>();
+        next->insert(pair_name);
+        valuation_quiet_book_pairs = std::move(next);
+    }
+
+    /// Whether @p pair_name's quiet book may mark equity.
+    [[nodiscard]] bool valuation_quiet_book_for(const std::string& pair_name) const
+    {
+        return valuation_quiet_book_pairs
+            && valuation_quiet_book_pairs->count(pair_name) > 0;
+    }
 };
 
 // ---------------------------------------------------------------------------

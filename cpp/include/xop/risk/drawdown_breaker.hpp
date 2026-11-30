@@ -39,6 +39,7 @@
 #define XOP_RISK_DRAWDOWN_BREAKER_HPP
 
 #include <chrono>
+#include <limits>
 #include <vector>
 
 namespace xop::risk {
@@ -300,6 +301,94 @@ struct WindowCooldownDecision {
 /// breaker fires earlier, the safe failure direction for a nominal that
 /// only matters in the first cycles of a run.
 inline constexpr double kWindowAnchorFallbackUsd = 1.50;
+
+// ---------------------------------------------------------------------------
+// [S27-LIFT 2026-11-29] A booked flow, and the unvaluable-book pause after it.
+//
+// Booking an external flow (a bridge or an options top-up) discards the
+// drawdown peak -- restart semantics -- and leaves the next valuation to seed
+// it again. A restart's next valuation is clean: every book counts as moving
+// on its first reads. A mid-run flow's may not be for hours: a held asset
+// whose only market is a quiet book rides an expired carry, the valuation is
+// not authoritative, and the peak stays at zero. On 2026-11-29 that paused
+// the engine (S27, a zero peak) right after an options top-up, and nothing
+// lifted the pause: S33 says "an unvaluable book is cleared by valuation
+// returning", but only the rolling window had a cooldown, for its own latch,
+// and the operator's Resume re-paused at once while the peak stayed zero.
+// ---------------------------------------------------------------------------
+
+/// After a booked flow discarded the peak, may this valuation seed it again
+/// although it is not authoritative (a held asset rides an expired carry)?
+///
+/// Yes, once, when something in the book is priced: the carried prices are
+/// the ones the frozen peak was being compared with until the flow, and a
+/// peak from them keeps both breakers armed, where a zero peak leaves the
+/// drawdown breaker unable to fire and pauses the engine (S27). Not when
+/// nothing is priced (`all_held_assets_unpriced`): that book cannot be
+/// valued at all, and the S27 pause is right.
+[[nodiscard]] constexpr bool flow_reanchor_may_seed(
+    bool   flow_reanchor_pending,
+    double peak_equity_usd,
+    double equity_usd,
+    bool   all_held_assets_unpriced) noexcept
+{
+    return flow_reanchor_pending
+        && !(peak_equity_usd > 0.0)
+        && equity_usd > 0.0                                       // NaN fails
+        && equity_usd < std::numeric_limits<double>::infinity()
+        && !all_held_assets_unpriced;
+}
+
+/// Consecutive valuable evaluations required to lift an unvaluable-book
+/// pause: the same debounce as the valuation authority gate's re-arm.
+inline constexpr int kUnvaluableLiftStreak = 10;
+
+/// What the unvaluable-book lift decided this heartbeat.
+struct UnvaluableLiftDecision {
+    /// Clear `breaker_pause_active_` AND `unvaluable_latched_`.
+    bool clear_latch{false};
+    /// Publish BotStatus::Running: only with clear_latch, and never under
+    /// the operator's pause flag (see the window cooldown's note above).
+    bool set_running{false};
+};
+
+/// One heartbeat of the unvaluable-book lift.
+///
+/// Lifts only a pause the unvaluable-book check OWNS (`unvaluable_latched`):
+/// every other breaker that trips -- max drawdown, ledger divergence, the
+/// rolling window -- revokes that ownership, as it revokes the window's, so
+/// this can never resume out from under one of them. And only after
+/// kUnvaluableLiftStreak consecutive heartbeats on which the book is
+/// valuable (`!unvaluable_now`, with a peak), the drawdown is under its
+/// threshold and the rolling window is not breached.
+///
+/// `lift_streak` is the engine's persistent counter, updated in place.
+[[nodiscard]] inline UnvaluableLiftDecision evaluate_unvaluable_lift(
+    bool   breaker_pause_active,
+    bool   unvaluable_latched,
+    bool   gui_pause_active,
+    bool   unvaluable_now,
+    double peak_equity_usd,
+    double drawdown_frac,
+    double max_drawdown_frac,
+    bool   window_breached,
+    int&   lift_streak) noexcept
+{
+    if (!breaker_pause_active || !unvaluable_latched) {
+        lift_streak = 0;   // not this check's pause: no streak toward lifting it
+        return {};
+    }
+    if (unvaluable_now || !(peak_equity_usd > 0.0)
+        || !(drawdown_frac < max_drawdown_frac)   // NaN-safe: resets
+        || window_breached) {
+        lift_streak = 0;
+        return {};
+    }
+    ++lift_streak;
+    if (lift_streak < kUnvaluableLiftStreak) return {};
+    lift_streak = 0;
+    return {/*clear_latch=*/true, /*set_running=*/!gui_pause_active};
+}
 
 // ---------------------------------------------------------------------------
 // Portfolio equity valuation ([DRAWDOWN-EQUITY 2026-08-04]).

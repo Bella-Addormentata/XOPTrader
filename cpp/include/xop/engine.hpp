@@ -2711,6 +2711,31 @@ private:
     /// Invariant: false whenever `breaker_pause_active_` is false.
     bool window_loss_latched_{false};
 
+    /// [S27-LIFT 2026-11-29] True only while `breaker_pause_active_` is OWNED
+    /// by the unvaluable-book check (S27, either site). That pause lifts
+    /// itself once the book is valued again (risk::evaluate_unvaluable_lift);
+    /// every other breaker that trips revokes this, as it revokes
+    /// `window_loss_latched_` -- the ledger, max-drawdown and rolling-window
+    /// escalations in Step 13 -- so the lift can never resume out from under
+    /// one of them. Cleared with the latch (operator Resume, a cooldown).
+    /// Invariant: false whenever `breaker_pause_active_` is false.
+    bool unvaluable_latched_{false};
+    /// [S27-LIFT] Consecutive valuable evaluations toward lifting that pause.
+    int unvaluable_lift_streak_{0};
+
+    /// [S27-LIFT 2026-11-29] Set wherever a booked flow (or an inventory
+    /// correction) discards the drawdown peak -- restart semantics -- and
+    /// cleared once the peak is seeded again. While set, a valuation that is
+    /// not authoritative may seed it (risk::flow_reanchor_may_seed): a
+    /// restart's first book reads count as moving and value cleanly, a
+    /// mid-run flow's may not for hours, and a zero peak pauses the engine.
+    bool flow_reanchor_pending_{false};
+
+    /// [S27-LIFT] Seed the peak after a booked flow, when
+    /// risk::flow_reanchor_may_seed allows; clears flow_reanchor_pending_
+    /// once a peak exists. `where` names the call site for the log.
+    void reanchor_peak_after_flow(double equity_usd, const char* where);
+
     /// [S17 2026-08-23] Last depeg status logged per pair, so Step 3 logs
     /// transitions at full severity and ongoing states at debug.
     std::unordered_map<std::string, DepegStatus> depeg_logged_status_;

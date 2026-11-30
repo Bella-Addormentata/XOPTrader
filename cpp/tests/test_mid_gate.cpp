@@ -682,6 +682,85 @@ TEST(MidGateIngestTest, UnchangedBookExpiresAsConfirmingEvidence) {
         << "a frozen book must not keep marking equity";
 }
 
+// [QUIET-BOOK 2026-11-29] pairs[].valuation_quiet_book.  XCH/DBX's best bid
+// and ask can sit unchanged for hours: by the rule above that book is frozen,
+// DBX rides an expired carry, and the valuation degrades every cycle -- which
+// on 2026-11-29 kept the engine paused after an options top-up.  An opted-in
+// pair's quiet book keeps marking equity, and only that: it still stops
+// counting as confirming evidence for quoting.
+TEST(MidGateIngestTest, AnOptedInQuietBookKeepsMarkingEquity) {
+    auto cfg = gate_cfg();
+    cfg.set_valuation_quiet_book_for("BYC/wUSDC.b");
+    State state;
+    MarketDataFeed feed(cfg, state);
+    const std::string pair = "BYC/wUSDC.b";
+
+    feed.ingest_block_height(100);
+    feed.ingest_reference_anchor(pair, 0.0, /*peg_target=*/1.0);
+
+    const std::vector<CompetingOffer> quiet{
+        mk_offer("b1", Side::Bid, 0.995, 5'000'000),
+        mk_offer("a1", Side::Ask, 1.005, 5'000'000),
+    };
+    for (int i = 0; i < 62; ++i) {
+        feed.ingest_competing_offers(pair, quiet, {}, 1'000, 1'000);
+    }
+    ASSERT_EQ(feed.dex_print_age(pair), 61);
+    EXPECT_FALSE(feed.book_evidence_fresh(pair))
+        << "quoting still treats the quiet book as frozen";
+
+    feed.refresh({pair});
+    EXPECT_TRUE(feed.mid_valuation_grade(pair))
+        << "an opted-in quiet book may still mark equity";
+}
+
+TEST(MidGateIngestTest, TheQuietBookOptInIsThePairsOwn) {
+    auto cfg = gate_cfg();
+    cfg.set_valuation_quiet_book_for("XCH/DBX");   // another pair
+    State state;
+    MarketDataFeed feed(cfg, state);
+    const std::string pair = "BYC/wUSDC.b";
+
+    feed.ingest_block_height(100);
+    feed.ingest_reference_anchor(pair, 0.0, /*peg_target=*/1.0);
+    const std::vector<CompetingOffer> quiet{
+        mk_offer("b1", Side::Bid, 0.995, 5'000'000),
+        mk_offer("a1", Side::Ask, 1.005, 5'000'000),
+    };
+    for (int i = 0; i < 62; ++i) {
+        feed.ingest_competing_offers(pair, quiet, {}, 1'000, 1'000);
+    }
+    feed.refresh({pair});
+    EXPECT_FALSE(feed.mid_valuation_grade(pair))
+        << "a pair that did not opt in keeps the frozen-book rule";
+    EXPECT_TRUE(cfg.valuation_quiet_book_for("XCH/DBX"));
+    EXPECT_FALSE(cfg.valuation_quiet_book_for("BYC/wUSDC.b"));
+    EXPECT_FALSE(MarketDataConfig{}.valuation_quiet_book_for("XCH/DBX"))
+        << "off by default";
+}
+
+TEST(MidGateIngestTest, AQuietBookOutsideTheAnchorBandStillCannotMarkEquity) {
+    auto cfg = gate_cfg();
+    cfg.set_valuation_quiet_book_for("BYC/wUSDC.b");
+    State state;
+    MarketDataFeed feed(cfg, state);
+    const std::string pair = "BYC/wUSDC.b";
+
+    feed.ingest_block_height(100);
+    feed.ingest_reference_anchor(pair, 0.0, /*peg_target=*/1.0);
+    // A coherent but dislocated book, far past the band around the 1.0 peg.
+    const std::vector<CompetingOffer> away{
+        mk_offer("b1", Side::Bid, 4.98, 5'000'000),
+        mk_offer("a1", Side::Ask, 5.02, 5'000'000),
+    };
+    for (int i = 0; i < 62; ++i) {
+        feed.ingest_competing_offers(pair, away, {}, 1'000, 1'000);
+    }
+    feed.refresh({pair});
+    EXPECT_FALSE(feed.mid_valuation_grade(pair))
+        << "the opt-in waives only the movement test, not the anchor band";
+}
+
 // A non-finite CEX sample must never grant valuation grade.  The grade
 // predicate is independent of select_anchor (which already skips
 // non-finite values), so a bare `cex_mid > 0.0` there let +inf bless an

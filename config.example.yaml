@@ -277,6 +277,18 @@ pairs:
     # market_data comment on book_side_agree_max_spread_bps before setting it.
     # book_side_agree_max_spread_bps_override: 1500.0      # [OPTIONAL, default: unset -> market_data.book_side_agree_max_spread_bps]
 
+    # -- A quiet book may still value this pair's asset [QUIET-BOOK] --
+    # A book whose mid has not moved in ~60 heartbeats (~20 minutes) counts as
+    # FROZEN and stops marking equity: an asset priced only through it rides
+    # its last price, and past risk.valuation_carry_ttl_blocks the valuation
+    # degrades (the peak freezes; with no peak at all the engine pauses).  A
+    # thin market such as XCH/DBX can sit on the same best bid and ask for
+    # hours.  true lets this pair's QUIET book keep marking equity while it is
+    # still two-sided, coherent, freshly fetched and inside the anchor band.
+    # Valuation only: for quoting the quiet book still stops counting as
+    # confirming evidence.  Restart required.
+    # valuation_quiet_book: true                           # [OPTIONAL, default: false]
+
     # -- Per-pair 24h activity-adaptive controller --
     # See strategy.activity_adaptive_spacing for what the controller does.
     # The first three mirror their strategy-level namesakes and are unset by

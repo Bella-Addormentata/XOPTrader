@@ -669,3 +669,113 @@ TEST(BreakerOwnership, ThresholdBoundaryAndNanReadings)
                                           streak).clear_latch);
     EXPECT_EQ(streak, 0) << "an unordered comparison must not resume trading";
 }
+
+// ============================================================================
+// [S27-LIFT 2026-11-29] A booked flow, and the unvaluable-book pause after it
+// ============================================================================
+//
+// 2026-11-29 21:25 CT: an options top-up (30.02 XCH and 60 wUSDC.b) was booked
+// as external capital and discarded the $432.50 peak (restart semantics).
+// The next valuation was not authoritative -- DBX, a third of the book, rode
+// a carry past its TTL because its only market, XCH/DBX, was quiet -- so the
+// peak stayed at zero, S27 paused the engine fail-closed, and nothing lifted
+// the pause.
+
+using xop::risk::flow_reanchor_may_seed;
+using xop::risk::evaluate_unvaluable_lift;
+using xop::risk::kUnvaluableLiftStreak;
+
+TEST(FlowReanchor, ACarriedValuationSeedsThePeakAfterABookedFlow)
+{
+    // The 2026-11-29 shape: pending, peak discarded, $327.18 of equity, DBX
+    // carried but XCH and the stables live.
+    EXPECT_TRUE(flow_reanchor_may_seed(/*pending=*/true, /*peak=*/0.0,
+                                       /*equity=*/327.18,
+                                       /*all_unpriced=*/false));
+    // With that peak the fail-closed check no longer pauses: a peak, and not
+    // everything unpriced.
+    EXPECT_FALSE(unvaluable_book_must_fail_closed(true, /*degraded=*/true,
+                                                  false, 327.18, true));
+}
+
+TEST(FlowReanchor, OnlyAfterAFlowOnlyOverAZeroPeakAndOnlyWhenSomethingIsPriced)
+{
+    EXPECT_FALSE(flow_reanchor_may_seed(false, 0.0, 327.18, false))
+        << "no flow: a non-authoritative valuation still may not seed (S20)";
+    EXPECT_FALSE(flow_reanchor_may_seed(true, 345.10, 327.18, false))
+        << "a peak exists: only the authoritative path may move it";
+    EXPECT_FALSE(flow_reanchor_may_seed(true, 0.0, 327.18, /*all_unpriced=*/true))
+        << "nothing priced: the S27 pause is right";
+    EXPECT_FALSE(flow_reanchor_may_seed(true, 0.0, 0.0, false));
+    EXPECT_FALSE(flow_reanchor_may_seed(
+        true, 0.0, std::numeric_limits<double>::quiet_NaN(), false));
+    EXPECT_FALSE(flow_reanchor_may_seed(
+        true, 0.0, std::numeric_limits<double>::infinity(), false));
+}
+
+TEST(UnvaluableLift, TheValuedBookLiftsTheChecksOwnPauseAfterTenHeartbeats)
+{
+    EXPECT_EQ(kUnvaluableLiftStreak, 10);
+    int streak = 0;
+    for (int i = 0; i < kUnvaluableLiftStreak - 1; ++i) {
+        EXPECT_FALSE(evaluate_unvaluable_lift(
+            /*breaker_pause_active=*/true, /*unvaluable_latched=*/true,
+            /*gui_pause_active=*/false, /*unvaluable_now=*/false,
+            /*peak=*/345.10, /*dd=*/0.05, /*max_dd=*/0.25,
+            /*window_breached=*/false, streak).clear_latch);
+    }
+    const auto d = evaluate_unvaluable_lift(true, true, false, false, 345.10,
+                                            0.05, 0.25, false, streak);
+    EXPECT_TRUE(d.clear_latch);
+    EXPECT_TRUE(d.set_running);
+    EXPECT_EQ(streak, 0);
+}
+
+TEST(UnvaluableLift, NeverAnotherBreakersPauseAndNeverUnderTheOperatorsFlag)
+{
+    int streak = 0;
+    for (int i = 0; i < 2 * kUnvaluableLiftStreak; ++i) {
+        EXPECT_FALSE(evaluate_unvaluable_lift(true, /*unvaluable_latched=*/false,
+                                              false, false, 345.10, 0.05, 0.25,
+                                              false, streak).clear_latch)
+            << "revoked (a drawdown, ledger or window trip): the operator's";
+    }
+    EXPECT_EQ(streak, 0);
+    EXPECT_FALSE(evaluate_unvaluable_lift(/*breaker_pause_active=*/false, true,
+                                          false, false, 345.10, 0.05, 0.25,
+                                          false, streak).clear_latch);
+
+    for (int i = 0; i < kUnvaluableLiftStreak - 1; ++i) {
+        (void)evaluate_unvaluable_lift(true, true, /*gui_pause_active=*/true,
+                                       false, 345.10, 0.05, 0.25, false, streak);
+    }
+    const auto d = evaluate_unvaluable_lift(true, true, true, false, 345.10,
+                                            0.05, 0.25, false, streak);
+    EXPECT_TRUE(d.clear_latch) << "the latch goes...";
+    EXPECT_FALSE(d.set_running) << "...but the operator's pause stays";
+}
+
+TEST(UnvaluableLift, AnyHeartbeatThatIsNotValuableAndCalmStartsTheCountAgain)
+{
+    const double nan = std::numeric_limits<double>::quiet_NaN();
+    struct Case { bool unvaluable; double peak; double dd; bool breached; };
+    const Case resets[] = {
+        {true, 345.10, 0.05, false},    // still unvaluable
+        {false, 0.0, 0.0, false},       // no peak yet
+        {false, 345.10, 0.25, false},   // drawdown AT the threshold
+        {false, 345.10, nan, false},    // an unordered drawdown reading
+        {false, 345.10, 0.05, true},    // the rolling window breached
+    };
+    for (const auto& c : resets) {
+        int streak = 0;
+        for (int i = 0; i < kUnvaluableLiftStreak - 1; ++i) {
+            (void)evaluate_unvaluable_lift(true, true, false, false, 345.10,
+                                           0.05, 0.25, false, streak);
+        }
+        EXPECT_EQ(streak, kUnvaluableLiftStreak - 1);
+        EXPECT_FALSE(evaluate_unvaluable_lift(true, true, false, c.unvaluable,
+                                              c.peak, c.dd, 0.25, c.breached,
+                                              streak).clear_latch);
+        EXPECT_EQ(streak, 0);
+    }
+}

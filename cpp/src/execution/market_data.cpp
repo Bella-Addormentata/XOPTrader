@@ -2061,10 +2061,23 @@ void MarketDataFeed::apply_mid_gate(PairState& ps, const MarketDataConfig& cfg)
         || (sides_examined && book_sides_ok && book_agrees_with_itself);
     // [SYNTH] A mid a synthetic reference contributed to is never graded,
     // whatever else holds (compute_mid already keeps it off a DEX mid).
+    // [QUIET-BOOK 2026-11-29] An opted-in pair's book may mark equity while
+    // QUIET -- its mid unmoved past kMaxConfirmingPrintAge -- provided
+    // everything else a live book needs holds: built from the filtered book,
+    // freshly fetched, two-sided, with an independent anchor in the filter,
+    // the sides checks above (book_side_safe) and the published-mid gate,
+    // which has already refused a mid outside the anchor band. Valuation
+    // only: dex_fresh / dex_fresh_grade, which the gate and quoting read,
+    // are unchanged.
+    const bool quiet_book_grade = cfg.valuation_quiet_book_for(ps.pair_name)
+        && ps.bbo_from_filtered_book
+        && ps.ob_updated_at != Timestamp{}
+        && now - ps.ob_updated_at <= cfg.stale_threshold
+        && ps.bbo_filter_had_independent_anchor;
     ps.mid_valuation_grade = ps.mid_price > 0.0
         && !ps.mid_synthetic
         && book_side_safe
-        && ((book_two_sided && dex_fresh_grade) || cex_fresh);
+        && ((book_two_sided && (dex_fresh_grade || quiet_book_grade)) || cex_fresh);
 }
 
 void MarketDataFeed::ingest_reference_anchor(const std::string& pair_name,

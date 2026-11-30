@@ -982,6 +982,12 @@ std::vector<PairConfig> parse_pairs(const YAML::Node& root)
             p.book_side_agree_max_spread_bps_override = agree_bps;
         }
 
+        // [QUIET-BOOK 2026-11-29] A quiet book may mark this pair's equity.
+        if (item["valuation_quiet_book"] && item["valuation_quiet_book"].IsDefined()
+            && !item["valuation_quiet_book"].IsNull()) {
+            p.valuation_quiet_book = item["valuation_quiet_book"].as<bool>();
+        }
+
         // [OFFER-EXPIRY] Per-pair expiry, in seconds.  Parsed through
         // int64_t so a negative literal is REJECTED rather than wrapping to
         // a four-billion-second expiry (CWE-681).

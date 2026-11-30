@@ -37,6 +37,33 @@ Versioning follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   goes for the startup scans (`powershell`) and `chia keys show`. A test now
   checks that every console program the GUI starts is started without one.
 
+### Engine: an options top-up no longer leaves it paused
+
+On 2026-11-29 at 21:25 CT the options book topped its address up (30.02 XCH
+and 60 wUSDC.b). The engine booked that as external capital and, as on every
+booked flow, discarded its drawdown peak to re-seed it from the next
+valuation. That valuation was not authoritative: DBX, a third of the book,
+had ridden its last price for hours because XCH/DBX's book never moved. The
+peak stayed at zero, the unvaluable-book check (S27) paused the engine, and
+nothing lifted the pause; Resume re-paused at once.
+
+- **After a booked flow, the peak is re-seeded even from a carried
+  valuation**, as long as something is priced (`risk::flow_reanchor_may_seed`).
+  Both breakers stay armed against it. A restart's first valuation is clean;
+  a mid-run flow's may not be for hours.
+- **The unvaluable-book pause lifts itself once the book is valued again**:
+  a peak, something priced, the drawdown under its threshold and the rolling
+  window quiet, for 10 heartbeats (`risk::evaluate_unvaluable_lift`). Only a
+  pause that check owns: a max-drawdown, ledger or rolling-window trip in the
+  meantime revokes that, and the pause then waits for the operator, as
+  before. Under the operator's own Pause the latch clears but the engine
+  stays paused.
+- **`pairs[].valuation_quiet_book`** (default false): a pair's QUIET book --
+  two-sided, coherent, freshly fetched, inside the anchor band, its mid
+  unmoved for ~20 minutes -- may still value its asset. For XCH/DBX, so DBX
+  stops riding an expired carry. Valuation only: for quoting, the quiet book
+  still stops counting as confirming evidence.
+
 ### Options: listings are no longer refused through a slow heartbeat
 
 - **The engine publishes every refresh of its fence list**, not only the one
