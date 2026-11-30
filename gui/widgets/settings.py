@@ -5436,9 +5436,10 @@ class SettingsWidget(QWidget):
 
         try:
             options_config.parse(copy.deepcopy(root))
-        except (TypeError, ValueError) as exc:
+        except (TypeError, ValueError, ArithmeticError) as exc:
             # OptionsConfigError, and [review #267] the parser's own int()
-            # of a value such as chia.wallet_port: typo.
+            # of a value such as chia.wallet_port: typo, or a YAML .inf
+            # (OverflowError).
             problems.append(f"options: {exc}")
         rebalance = section("warp").get("rebalance")
         if isinstance(rebalance, dict) and rebalance.get("enabled"):

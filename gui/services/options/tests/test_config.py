@@ -662,3 +662,40 @@ def test_a_section_left_blank_is_read_as_its_defaults(name) -> None:
 def test_a_bad_off_peg_tolerance_is_refused(raw) -> None:
     with pytest.raises(config.OptionsConfigError, match="peg_tolerance_pct"):
         _parse(market={"peg_tolerance_pct": raw})
+
+
+@pytest.mark.parametrize(
+    "where",
+    ["wallet.port", "wallet.fingerprint", "chia.wallet_port", "expiries", "prometheus_port"],
+)
+def test_an_infinite_number_is_a_settings_problem_not_an_overflow(where) -> None:
+    """[review #267] PyYAML reads .inf (or 1e999) as float('inf'), and int(inf)
+    raises OverflowError, which the parser's (TypeError, ValueError) handlers
+    let past every caller."""
+    inf = float("inf")
+    section = _section()
+    root: dict = {"options": section, "chia": {"wallet_host": "localhost", "wallet_port": 9256}}
+    if where == "wallet.port":
+        section["wallet"] = dict(section["wallet"], port=inf)
+    elif where == "wallet.fingerprint":
+        section["wallet"] = dict(section["wallet"], fingerprint=inf)
+    elif where == "chia.wallet_port":
+        root["chia"]["wallet_port"] = inf
+    elif where == "expiries":
+        section["expiries"] = [inf]
+    else:
+        section["wallet"] = dict(section["wallet"], port=9256, share_trading_wallet=True,
+                                 fingerprint=42, address="xch1" + "q" * 58)
+        root["chia"]["wallet_fingerprint"] = 42
+        root["monitoring"] = {"prometheus_port": inf}
+    with pytest.raises(config.OptionsConfigError):
+        config.parse(root)
+
+
+def test_another_hosts_book_is_not_refused_over_the_trading_wallets_port() -> None:
+    """[review #267] The trading wallet's port is read only for a book on the
+    same host, as before: a remote book with a junk chia.wallet_port parses."""
+    section = _section(wallet={"host": "10.0.0.9", "port": 9356, "cert_path": "c", "key_path": "k"})
+    parsed = config.parse({"options": section,
+                           "chia": {"wallet_host": "localhost", "wallet_port": "typo"}})
+    assert parsed is not None

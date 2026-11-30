@@ -384,3 +384,49 @@ def test_an_outside_write_before_the_saves_signal_arrives_is_still_reported(qapp
         assert window.calls == [("changed", str(path))]
     finally:
         watcher.stop()
+
+
+def test_the_file_put_back_to_its_pre_save_bytes_after_a_save_is_reported(qapp, tmp_path) -> None:
+    """[review #267] saved() on the watched file takes the save's digest as the
+    last seen, so the file put back to what it held BEFORE the save is news."""
+    from gui.widgets.main_window import MainWindow
+
+    path = tmp_path / "config.yaml"
+    original = "chia:\n  wallet_port: 9256\n"
+    path.write_text(original, encoding="utf-8")
+    settings = _SettingsPage()
+    window = _Window(settings, _Bridge(path), _OptionsPage())
+    MainWindow._start_config_watch(window, window._bridge)
+    watcher = window._config_watch
+    try:
+        config_split.dump_preserving(path, {"chia": {"wallet_port": 19256}})  # the save
+        _edit(path, original)  # put back by another program, before the signal
+        settings.config_saved.emit(str(path))
+        watcher.check()
+        watcher.check()
+        assert window.calls == [("changed", str(path))]
+    finally:
+        watcher.stop()
+
+
+def test_a_restore_that_keeps_the_old_mtime_and_size_is_still_reported(qapp, tmp_path) -> None:
+    from gui.widgets.main_window import MainWindow
+
+    path = tmp_path / "config.yaml"
+    original = "chia:\n  wallet_port: 9256\n"
+    path.write_text(original, encoding="utf-8")
+    before = path.stat()
+    settings = _SettingsPage()
+    window = _Window(settings, _Bridge(path), _OptionsPage())
+    MainWindow._start_config_watch(window, window._bridge)
+    watcher = window._config_watch
+    try:
+        config_split.dump_preserving(path, {"chia": {"wallet_port": 19256}})
+        path.write_text(original, encoding="utf-8")
+        os.utime(path, ns=(before.st_atime_ns, before.st_mtime_ns))  # as if never touched
+        settings.config_saved.emit(str(path))
+        watcher.check()
+        watcher.check()
+        assert window.calls == [("changed", str(path))]
+    finally:
+        watcher.stop()

@@ -102,6 +102,15 @@ class ConfigFileWatcher(QObject):
             return
         new = Path(str(path))
         if self._path is not None and _same_path(new, self._path):
+            # [review] The save's own bytes become the last seen, if no look
+            # has taken them yet: otherwise the file put back to what it held
+            # BEFORE the save -- even with its old mtime and size -- read as
+            # "nothing changed". Looked at afresh either way.
+            digest, count = config_split.last_own_write(self._path)
+            if count > self._own_count:
+                self._digest, self._own_count = digest, count
+                self._stat = self._pending = None
+                self._refused = None
             return
         self._path = new
         self._pending = None
