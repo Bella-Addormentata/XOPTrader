@@ -150,7 +150,9 @@ def test_a_take_re_arms_without_resetting_the_risk_baselines():
     scan = _body(text, SECONDARY)
     assert "inventory_reconcile_capital_[sid] = true;" in scan
     step11 = _body(text, STEP11)
-    reset = step11.index("peak_equity_hwm_usd_ = 0.0;")
+    # [S27-LIFT] Every restart-semantics discard goes through one helper,
+    # which also marks the re-anchor pending.
+    reset = step11.index("discard_peak_for_flow();")
     gate = step11.rindex("capital_event", 0, reset)
     assert "inventory_reconcile_capital_.find(aid)" in step11[gate - 600:gate]
 
@@ -165,13 +167,13 @@ def test_step11s_restart_reconcile_re_anchors_a_secondary_asset():
     tail = step11[write:write + 1700]
     assert "is_secondary_bridge_asset(" in tail
     assert "options_capital_assets_.count(aid) > 0" in tail
-    assert "peak_equity_hwm_usd_ = 0.0;" in tail
+    assert "discard_peak_for_flow();" in tail
     assert "pnl_window_rebase_assets_[aid] = block_height;" in tail
 
 
 def test_the_secondary_scan_re_anchors_and_rebases_together():
     scan = _body(_engine(), SECONDARY)
-    assert "peak_equity_hwm_usd_ = 0.0;" in scan
+    assert "discard_peak_for_flow();" in scan
     assert "pnl_window_rebase_assets_[a] = block_height;" in scan
 
 
