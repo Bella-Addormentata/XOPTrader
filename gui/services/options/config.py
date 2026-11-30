@@ -239,7 +239,10 @@ def _expiry(raw: Any) -> int:
     if isinstance(raw, bool):
         raise OptionsConfigError("options.expiries: entries must be timestamps")
     if isinstance(raw, (int, float)):
-        return int(raw)
+        try:
+            return int(raw)
+        except (OverflowError, ValueError) as exc:  # .inf / .nan in YAML [review]
+            raise OptionsConfigError(f"options.expiries: {raw!r} is not a timestamp") from exc
     if isinstance(raw, datetime.datetime):
         moment = raw
     else:
@@ -752,7 +755,7 @@ def parse(root: Any) -> OptionsConfig | None:
         )
     try:
         port = int(wallet_raw.get("port") or 0)
-    except (TypeError, ValueError) as exc:
+    except (TypeError, ValueError, OverflowError) as exc:  # OverflowError: .inf [review]
         raise OptionsConfigError("options.wallet.port must be a number") from exc
     if not 1 <= port <= 65535:
         raise OptionsConfigError(
@@ -766,7 +769,15 @@ def parse(root: Any) -> OptionsConfig | None:
     host = str(wallet_raw.get("host") or "localhost").strip()
     ours, theirs = host.lower().strip("[]"), trading_host.strip("[]")
     same_host = ours == theirs or {ours, theirs} <= _THIS_MACHINE
-    same_daemon = same_host and port == int(chia.get("wallet_port") or 9256)
+    # [review] Short-circuited as before -- a book on another host is not
+    # refused over the trading wallet's port -- but a non-number there is a
+    # settings problem, not an exception past every handler.
+    same_daemon = False
+    if same_host:
+        try:
+            same_daemon = port == int(chia.get("wallet_port") or 9256)
+        except (TypeError, ValueError, OverflowError) as exc:
+            raise OptionsConfigError("chia.wallet_port must be a number") from exc
     if same_daemon and not share:
         raise OptionsConfigError(
             "options.wallet points at the trading wallet's RPC port. A dedicated wallet is "
@@ -775,7 +786,7 @@ def parse(root: Any) -> OptionsConfig | None:
     fingerprint_raw = wallet_raw.get("fingerprint")
     try:
         fingerprint = None if fingerprint_raw in (None, "") else int(fingerprint_raw)
-    except (TypeError, ValueError) as exc:
+    except (TypeError, ValueError, OverflowError) as exc:
         raise OptionsConfigError("options.wallet.fingerprint must be a number") from exc
     trading_key = str(chia.get("wallet_fingerprint") or "").strip()
     if fingerprint is not None and trading_key == str(fingerprint) and not share:
@@ -821,7 +832,7 @@ def parse(root: Any) -> OptionsConfig | None:
         monitoring = root.get("monitoring") if isinstance(root.get("monitoring"), dict) else {}
         try:
             metrics_port = int(monitoring.get("prometheus_port") or 9090)
-        except (TypeError, ValueError) as exc:
+        except (TypeError, ValueError, OverflowError) as exc:
             raise OptionsConfigError(
                 "monitoring.prometheus_port must be a number; or set "
                 "options.wallet.engine_metrics_url"

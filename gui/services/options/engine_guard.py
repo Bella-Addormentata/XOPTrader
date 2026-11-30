@@ -34,6 +34,7 @@ import urllib.request
 from collections.abc import Callable, Sequence
 from typing import Any
 
+from gui.services.no_window import no_window
 from gui.services.options import signing
 
 #: The engine's executable, without ``.exe``. The GUI (``xop_trader_gui``) is
@@ -86,8 +87,15 @@ def _probe_http(url: str) -> tuple[bool | None, str]:
 
 
 def _run(argv: list[str]) -> subprocess.CompletedProcess:
+    # [NO-WINDOW] Asked before every signature: from the windowed GUI, a
+    # tasklist with a console of its own flashed a window every few seconds.
     return subprocess.run(  # noqa: S603 - fixed arguments, no shell
-        argv, capture_output=True, text=True, timeout=_PROCESS_TIMEOUT, check=False
+        argv,
+        capture_output=True,
+        text=True,
+        timeout=_PROCESS_TIMEOUT,
+        check=False,
+        **no_window(),
     )
 
 

@@ -18,6 +18,7 @@ therefore re-uses the *existing* file as a round-trip template
 from __future__ import annotations
 
 import copy
+import hashlib
 import logging
 import os
 import tempfile
@@ -46,6 +47,46 @@ _log = logging.getLogger(__name__)
 
 _file_locks: dict[str, threading.RLock] = {}
 _file_locks_guard = threading.Lock()
+
+# [CONFIG-WATCH] What this process last wrote to each file -- a SHA-256 of its
+# bytes, and a count that grows with every write -- so the GUI, which takes up
+# config.yaml edited outside it as a save, does not take its own writes
+# (Settings, the Wallet tab's Apply) for those.
+_own_writes: dict[str, tuple[str, int]] = {}
+_own_writes_count = 0
+_own_writes_guard = threading.Lock()
+
+
+def _own_key(path: Path) -> str:
+    return os.path.normcase(os.path.abspath(str(path)))
+
+
+def file_digest(data: bytes) -> str:
+    """SHA-256 of a file's bytes, as :func:`last_own_write` gives it."""
+    return hashlib.sha256(data).hexdigest()
+
+
+def last_own_write(path: Path) -> tuple[str | None, int]:
+    """[CONFIG-WATCH] The digest of what this process last wrote to *path*, and its count.
+
+    The count is 0 before the first write, and grows with each write to any
+    file: a reader that saw count *n* knows a write since by a larger one.
+    """
+    with _own_writes_guard:
+        return _own_writes.get(_own_key(path), (None, 0))
+
+
+def _note_own_write(path: Path, digest: str) -> None:
+    """Record *digest*, of the bytes this process just put at *path*.
+
+    [review #267] Taken from the staged file before it replaced *path*: the
+    destination read back afterwards could already hold another process's
+    write, which would then pass for this one's.
+    """
+    global _own_writes_count
+    with _own_writes_guard:
+        _own_writes_count += 1
+        _own_writes[_own_key(path)] = (digest, _own_writes_count)
 
 
 def file_lock(path: Path) -> threading.RLock:
@@ -102,6 +143,7 @@ def _atomic_write_text(path: Path, text: str, *, newline: str) -> None:
                 fh.write(text)
                 fh.flush()
                 os.fsync(fh.fileno())
+            staged = file_digest(tmp.read_bytes())
             # [RELOAD] The engine re-reads config.yaml within a heartbeat
             # of every save; on Windows its open read handle makes this
             # os.replace raise PermissionError. The read lasts
@@ -114,6 +156,7 @@ def _atomic_write_text(path: Path, text: str, *, newline: str) -> None:
                     if _attempt == 2:
                         raise
                     time.sleep(0.1)
+            _note_own_write(path, staged)
         finally:
             try:
                 if tmp.exists():

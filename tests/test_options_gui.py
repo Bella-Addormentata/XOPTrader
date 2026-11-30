@@ -1143,3 +1143,92 @@ def test_a_new_wallet_is_the_operator_s_to_switch_on(app, tmp_path, monkeypatch)
         )
     finally:
         _close(page, app)
+
+
+# --------------------------------------------------------------------------- #
+# [CONFIG-WATCH] config.yaml edited outside the app
+# --------------------------------------------------------------------------- #
+
+
+def _broken(folder: Path) -> Path:
+    """config.yaml with options the book refuses (a typo made outside the app)."""
+    path = _config(folder)
+    root = yaml.safe_load(path.read_text(encoding="utf-8"))
+    root["options"]["contract_xch"] = "lots"
+    path.write_text(yaml.safe_dump(root), encoding="utf-8")
+    return path
+
+
+def test_an_edit_outside_the_app_restarts_the_running_book_like_a_save(
+    app, tmp_path, monkeypatch
+):
+    _answer(monkeypatch, QMessageBox.StandardButton.Yes)
+    runner = _SavedOver()
+    page = _page(app, tmp_path, runner)
+    try:
+        page._buttons[Mode.LIVE].click()
+        page.follow_disk_change(tmp_path / "config.yaml")
+        assert runner.stops == 1 and runner.starts == [Mode.LIVE, Mode.LIVE]
+    finally:
+        _close(page, app)
+
+
+def test_an_outside_edit_whose_options_do_not_load_leaves_the_book_running(
+    app, tmp_path, monkeypatch
+):
+    _answer(monkeypatch, QMessageBox.StandardButton.Yes)
+    runner = _SavedOver()
+    page = _page(app, tmp_path, runner)
+    try:
+        page._buttons[Mode.LIVE].click()
+        page.follow_disk_change(_broken(tmp_path))
+
+        assert runner.stops == 0 and runner.starts == [Mode.LIVE]
+        assert runner.mode is Mode.LIVE
+        assert "do not load" in page._held.text()
+        assert "contract_xch" in page._held.text()
+        page.refresh()  # [review #267] still said after the page's next refresh
+        assert "do not load" in page._held.text()
+
+        # Fixed: taken up as any save, and no longer said.
+        page.follow_disk_change(_config(tmp_path))
+        assert runner.stops == 1 and runner.starts == [Mode.LIVE, Mode.LIVE]
+        page.refresh()
+        assert "do not load" not in page._held.text()
+    finally:
+        _close(page, app)
+
+
+def test_an_outside_edit_that_switches_options_off_switches_the_book_off(
+    app, tmp_path, monkeypatch
+):
+    _answer(monkeypatch, QMessageBox.StandardButton.Yes)
+    runner = _SavedOver()
+    page = _page(app, tmp_path, runner)
+    try:
+        page._buttons[Mode.LIVE].click()
+        page.follow_disk_change(_config(tmp_path, options=False))
+        assert runner.starts == [Mode.LIVE] and runner.mode is Mode.OFF
+    finally:
+        _close(page, app)
+
+
+def test_only_options_that_do_not_load_are_a_problem(tmp_path):
+    assert options_runner.disk_settings_problem(_config(tmp_path / "ok")) == ""
+    assert options_runner.disk_settings_problem(_config(tmp_path / "off", options=False)) == ""
+    problem = options_runner.disk_settings_problem(_broken(tmp_path / "typo"))
+    assert "contract_xch" in problem
+
+
+def test_a_value_the_parser_converts_itself_is_a_settings_problem(tmp_path, monkeypatch):
+    """[review #267] A ValueError from the parser's own int() is refused like an
+    OptionsConfigError, not raised past the page."""
+    path = _config(tmp_path)
+
+    def parse(root):
+        return int("typo")
+
+    monkeypatch.setattr(options_runner.config, "parse", parse)
+    with pytest.raises(options_runner.RunnerError, match="options config: invalid literal"):
+        options_runner.load_options(path)
+    assert "invalid literal" in options_runner.disk_settings_problem(path)

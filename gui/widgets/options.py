@@ -182,6 +182,9 @@ class OptionsWidget(QWidget):
         self._setup_error = ""
         #: Why the last switch-on was refused, until the next switch; for the toolbar chip.
         self._refusal = ""
+        #: [CONFIG-WATCH] Why config.yaml as edited outside the app was not
+        #: taken up, until settings that load are: shown on every refresh.
+        self._disk_problem = ""
         #: The record's contracts, read while the book is off (None: not read yet).
         self._on_record: tuple[Any, ...] | None = None
         #: [review] The mode a save stopped the book in, to start it again in
@@ -278,6 +281,27 @@ class OptionsWidget(QWidget):
 
     # -- wiring -----------------------------------------------------------------
 
+    def follow_disk_change(self, config_path: Path) -> None:
+        """[CONFIG-WATCH] config.yaml was edited outside the app: take it up as a save.
+
+        Nothing checked the edit before it was written, as Settings checks a
+        save: options that no longer load (a typo, a value out of range) are
+        not taken up, and a running book keeps the settings it started with
+        until the file loads again. The page says why. options.enabled set
+        false is a setting like any other: the book switches off.
+        """
+        problem = options_runner.disk_settings_problem(config_path)
+        if problem:
+            text = (
+                f"config.yaml changed outside the app, but its options do not load ({problem}). "
+                "The book keeps the settings it started with until they do."
+            )
+            self._disk_problem = text
+            self._held.setText(text)
+            _log.warning("[Options] %s", text)
+            return
+        self.attach(config_path, resume=False)
+
     def attach(self, config_path: Path, *, resume: bool = True) -> None:
         """Point the page at config.yaml and take up the remembered mode.
 
@@ -294,6 +318,7 @@ class OptionsWidget(QWidget):
         """
         new_path = Path(config_path)
         self._refusal = ""
+        self._disk_problem = ""  # settings that load, or a save of them: taken up now
         old = self._runner
         old_path = getattr(old, "config_path", None)
         saved_over = self._config_path is not None and _same_file(self._config_path, new_path)
@@ -548,9 +573,11 @@ class OptionsWidget(QWidget):
         self._state.setStyleSheet(f"font-weight: 600; color: {colour};")
         self._engine.setText(f"Trading engine: {snap.engine}" if snap.engine else "")
         if snap.held:
-            self._held.setText(snap.held)
+            self._held.setText("\n".join(filter(None, (snap.held, self._disk_problem))))
         elif snap.mode is not Mode.OFF:
-            self._held.setText("")  # running and nothing held; a refusal shown while off stays
+            # Running and nothing held (a refusal shown while off stays), but an
+            # edit outside the app that was not taken up is still said.
+            self._held.setText(self._disk_problem)
         self._market.setText(f"Market: {snap.market}" if snap.market else "")
         self._sub_account.setText(
             f"Options address: {snap.sub_account} (held against its target, collateral "

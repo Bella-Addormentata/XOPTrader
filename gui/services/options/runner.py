@@ -159,6 +159,10 @@ def _options_as_if_on(config_path: Path) -> config.OptionsConfig | None:
         return None
 
 
+class OptionsNotSetUpError(RunnerError):
+    """config.yaml switches the options book off (options.enabled is not true)."""
+
+
 def load_options(config_path: Path) -> config.OptionsConfig:
     """The ``options:`` section of config.yaml with secrets.yaml over it, or RunnerError."""
     from gui.services.config_split import load_merged
@@ -170,10 +174,31 @@ def load_options(config_path: Path) -> config.OptionsConfig:
     try:
         parsed = config.parse(root)
         if parsed is None:
-            raise RunnerError("options are not set up: options.enabled is not true in config.yaml")
+            raise OptionsNotSetUpError(
+                "options are not set up: options.enabled is not true in config.yaml"
+            )
         return config.resolve_database_path(parsed, config_path)
-    except config.OptionsConfigError as exc:
+    except (TypeError, ValueError, ArithmeticError) as exc:
+        # OptionsConfigError, and [review #267] a value the parser converts
+        # with int() itself (chia.wallet_port: typo, or a YAML .inf, whose
+        # int() raises OverflowError): refused the same way.
         raise RunnerError(f"options config: {exc}") from exc
+
+
+def disk_settings_problem(config_path: Path) -> str:
+    """[CONFIG-WATCH] Why config.yaml's options do not load, or "" when they load or are off.
+
+    A Settings save is checked before it is written; an edit made to the file
+    outside the app is not. The Options page takes up such an edit only when
+    its options load, or switch the book off.
+    """
+    try:
+        load_options(config_path)
+    except OptionsNotSetUpError:
+        return ""
+    except RunnerError as exc:
+        return str(exc)
+    return ""
 
 
 # -- the engine waits for the book -------------------------------------------------
