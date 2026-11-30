@@ -2610,6 +2610,21 @@ TEST(ConfigParserTest, QuietBookValuation_RoundTripsAndIsOffByDefault) {
     EXPECT_FALSE(cfg_off.pairs[0].valuation_quiet_book);
 }
 
+TEST(ConfigParserTest, QuietBookMaxAnchorDeviation_DefaultsParsesAndRejectsNegative) {
+    // [QUIET-BOOK review] market_data.valuation_quiet_book_max_anchor_dev_bps.
+    TempYaml tmp_absent(kMinimalValidYaml);
+    EXPECT_DOUBLE_EQ(xop::load_config(tmp_absent.path())
+                         .market_data.valuation_quiet_book_max_anchor_dev_bps,
+                     500.0);
+    const std::string base(kMinimalValidYaml);
+    TempYaml tmp_set(base + "\nmarket_data:\n  valuation_quiet_book_max_anchor_dev_bps: 250.0\n");
+    EXPECT_DOUBLE_EQ(xop::load_config(tmp_set.path())
+                         .market_data.valuation_quiet_book_max_anchor_dev_bps,
+                     250.0);
+    TempYaml tmp_bad(base + "\nmarket_data:\n  valuation_quiet_book_max_anchor_dev_bps: -1.0\n");
+    EXPECT_THROW(xop::load_config(tmp_bad.path()), xop::ConfigError);
+}
+
 TEST(ConfigParserTest, S33BookSideAgreeOverride_NonFiniteRejected) {
     // [review] The fourth case the review asked for, and the rejection twin
     // of the round-trip test above.  yaml-cpp hands back `.nan` / `.inf`

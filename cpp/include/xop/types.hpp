@@ -362,7 +362,18 @@ struct MarketSnapshot {
     // zero every USD figure whenever a filtered book went one-sided.
     // Defaults TRUE so hand-built snapshots (tests, tools) keep their
     // pre-S20 behaviour; MarketDataFeed::publish_snapshot always sets it.
+    //
+    // [QUIET-BOOK 2026-11-29] For a pair with pairs[].valuation_quiet_book,
+    // also true for a QUIET book (unmoved past kMaxConfirmingPrintAge) that
+    // is otherwise live and sits near its independent anchor. Readers that
+    // need live evidence -- the peg-suspension observer, the revive loss
+    // budget -- read mid_live_grade below instead.
     bool         mid_valuation_grade{true};
+
+    // [QUIET-BOOK review] The strict grade: mid_valuation_grade without the
+    // quiet-book allowance (a fresh, MOVING book or a fresh CEX leg). Same
+    // default, for the same reason.
+    bool         mid_live_grade{true};
 
     // [SYNTH 2026-10-22] The published mid rests on a revive pair's
     // SYNTHETIC quoting price (Dexie trades, crossed listings, an aged last

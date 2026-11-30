@@ -86,6 +86,7 @@ const char* to_string(AlertRule rule) noexcept
         case AlertRule::FeeBudgetBound:       return "FeeBudgetBound";
         case AlertRule::FeeBudgetUnfunded:    return "FeeBudgetUnfunded";
         case AlertRule::HedgeImbalance:       return "HedgeImbalance";
+        case AlertRule::BreakerLifted:        return "BreakerLifted";
     }
     return "UNKNOWN";
 }
@@ -93,7 +94,7 @@ const char* to_string(AlertRule rule) noexcept
 bool alert_rule_skips_cooldown(AlertRule rule) noexcept
 {
     return rule == AlertRule::ConfigReload || rule == AlertRule::PnlDrawdown
-        || rule == AlertRule::HedgeImbalance;
+        || rule == AlertRule::HedgeImbalance || rule == AlertRule::BreakerLifted;
 }
 
 AlertTier tier_for_rule(AlertRule rule) noexcept
@@ -132,6 +133,8 @@ AlertTier tier_for_rule(AlertRule rule) noexcept
         // [ALERT-NOISE] One-sided flow on a pair is a thing to look at, not a
         // page: the exposure limits and breakers act on what it leads to.
         case AlertRule::HedgeImbalance:
+        // [S27-LIFT] A pause lifting itself is news to read, not a page.
+        case AlertRule::BreakerLifted:
             return AlertTier::WARNING;
 
         // A quote stablecoin leaving its peg mis-values the entire book and

@@ -16,6 +16,8 @@
 #include <xop/config.hpp>
 #include <xop/risk/drawdown_breaker.hpp>
 
+#include "engine_source_scan.hpp"
+
 #include <chrono>
 #include <cmath>
 #include <limits>
@@ -688,29 +690,39 @@ using xop::risk::kUnvaluableLiftStreak;
 TEST(FlowReanchor, ACarriedValuationSeedsThePeakAfterABookedFlow)
 {
     // The 2026-11-29 shape: pending, peak discarded, $327.18 of equity, DBX
-    // carried but XCH and the stables live.
+    // carried but XCH and the stables live, nothing never-valued.
     EXPECT_TRUE(flow_reanchor_may_seed(/*pending=*/true, /*peak=*/0.0,
                                        /*equity=*/327.18,
-                                       /*all_unpriced=*/false));
+                                       /*valued_live=*/true,
+                                       /*never_valued=*/false));
     // With that peak the fail-closed check no longer pauses: a peak, and not
     // everything unpriced.
     EXPECT_FALSE(unvaluable_book_must_fail_closed(true, /*degraded=*/true,
                                                   false, 327.18, true));
 }
 
-TEST(FlowReanchor, OnlyAfterAFlowOnlyOverAZeroPeakAndOnlyWhenSomethingIsPriced)
+TEST(FlowReanchor, OnlyAfterAFlowOnlyOverAZeroPeakAndOnlyFromALiveValuation)
 {
-    EXPECT_FALSE(flow_reanchor_may_seed(false, 0.0, 327.18, false))
+    EXPECT_FALSE(flow_reanchor_may_seed(false, 0.0, 327.18, true, false))
         << "no flow: a non-authoritative valuation still may not seed (S20)";
-    EXPECT_FALSE(flow_reanchor_may_seed(true, 345.10, 327.18, false))
+    EXPECT_FALSE(flow_reanchor_may_seed(true, 345.10, 327.18, true, false))
         << "a peak exists: only the authoritative path may move it";
-    EXPECT_FALSE(flow_reanchor_may_seed(true, 0.0, 327.18, /*all_unpriced=*/true))
-        << "nothing priced: the S27 pause is right";
-    EXPECT_FALSE(flow_reanchor_may_seed(true, 0.0, 0.0, false));
+    EXPECT_FALSE(flow_reanchor_may_seed(true, 0.0, 327.18, /*valued_live=*/false, false))
+        << "[review] carries alone, even inside their TTL, are not a valuation";
+    EXPECT_FALSE(flow_reanchor_may_seed(true, 0.0, 0.0, true, false));
     EXPECT_FALSE(flow_reanchor_may_seed(
-        true, 0.0, std::numeric_limits<double>::quiet_NaN(), false));
+        true, 0.0, std::numeric_limits<double>::quiet_NaN(), true, false));
     EXPECT_FALSE(flow_reanchor_may_seed(
-        true, 0.0, std::numeric_limits<double>::infinity(), false));
+        true, 0.0, std::numeric_limits<double>::infinity(), true, false));
+}
+
+TEST(FlowReanchor, NeverOverAHoldingThatHasNeverBeenValued)
+{
+    // [review] A held asset with a route but no price counts $0: a peak from
+    // that equity leaves it out (the 2026-08-25 partial-book peak), and the
+    // zero-peak pause must hold until it has a price.
+    EXPECT_FALSE(flow_reanchor_may_seed(true, 0.0, 350.0, true,
+                                        /*never_valued=*/true));
 }
 
 TEST(UnvaluableLift, TheValuedBookLiftsTheChecksOwnPauseAfterTenHeartbeats)
@@ -721,11 +733,11 @@ TEST(UnvaluableLift, TheValuedBookLiftsTheChecksOwnPauseAfterTenHeartbeats)
         EXPECT_FALSE(evaluate_unvaluable_lift(
             /*breaker_pause_active=*/true, /*unvaluable_latched=*/true,
             /*gui_pause_active=*/false, /*unvaluable_now=*/false,
-            /*peak=*/345.10, /*dd=*/0.05, /*max_dd=*/0.25,
-            /*window_breached=*/false, streak).clear_latch);
+            /*valued_live=*/true, /*peak=*/345.10, /*dd=*/0.05,
+            /*max_dd=*/0.25, /*window_breached=*/false, streak).clear_latch);
     }
-    const auto d = evaluate_unvaluable_lift(true, true, false, false, 345.10,
-                                            0.05, 0.25, false, streak);
+    const auto d = evaluate_unvaluable_lift(true, true, false, false, true,
+                                            345.10, 0.05, 0.25, false, streak);
     EXPECT_TRUE(d.clear_latch);
     EXPECT_TRUE(d.set_running);
     EXPECT_EQ(streak, 0);
@@ -736,46 +748,174 @@ TEST(UnvaluableLift, NeverAnotherBreakersPauseAndNeverUnderTheOperatorsFlag)
     int streak = 0;
     for (int i = 0; i < 2 * kUnvaluableLiftStreak; ++i) {
         EXPECT_FALSE(evaluate_unvaluable_lift(true, /*unvaluable_latched=*/false,
-                                              false, false, 345.10, 0.05, 0.25,
-                                              false, streak).clear_latch)
+                                              false, false, true, 345.10, 0.05,
+                                              0.25, false, streak).clear_latch)
             << "revoked (a drawdown, ledger or window trip): the operator's";
     }
     EXPECT_EQ(streak, 0);
     EXPECT_FALSE(evaluate_unvaluable_lift(/*breaker_pause_active=*/false, true,
-                                          false, false, 345.10, 0.05, 0.25,
-                                          false, streak).clear_latch);
+                                          false, false, true, 345.10, 0.05,
+                                          0.25, false, streak).clear_latch);
 
     for (int i = 0; i < kUnvaluableLiftStreak - 1; ++i) {
         (void)evaluate_unvaluable_lift(true, true, /*gui_pause_active=*/true,
-                                       false, 345.10, 0.05, 0.25, false, streak);
+                                       false, true, 345.10, 0.05, 0.25, false,
+                                       streak);
     }
-    const auto d = evaluate_unvaluable_lift(true, true, true, false, 345.10,
-                                            0.05, 0.25, false, streak);
+    const auto d = evaluate_unvaluable_lift(true, true, true, false, true,
+                                            345.10, 0.05, 0.25, false, streak);
     EXPECT_TRUE(d.clear_latch) << "the latch goes...";
     EXPECT_FALSE(d.set_running) << "...but the operator's pause stays";
 }
 
-TEST(UnvaluableLift, AnyHeartbeatThatIsNotValuableAndCalmStartsTheCountAgain)
+TEST(UnvaluableLift, AnyHeartbeatThatIsNotValuedLiveAndCalmStartsTheCountAgain)
 {
     const double nan = std::numeric_limits<double>::quiet_NaN();
-    struct Case { bool unvaluable; double peak; double dd; bool breached; };
+    struct Case { bool unvaluable; bool live; double peak; double dd; bool breached; };
     const Case resets[] = {
-        {true, 345.10, 0.05, false},    // still unvaluable
-        {false, 0.0, 0.0, false},       // no peak yet
-        {false, 345.10, 0.25, false},   // drawdown AT the threshold
-        {false, 345.10, nan, false},    // an unordered drawdown reading
-        {false, 345.10, 0.05, true},    // the rolling window breached
+        {true, true, 345.10, 0.05, false},    // still unvaluable
+        {false, false, 345.10, 0.05, false},  // [review] valued only by carries
+        {false, true, 0.0, 0.0, false},       // no peak yet
+        {false, true, 345.10, 0.25, false},   // drawdown AT the threshold
+        {false, true, 345.10, nan, false},    // an unordered drawdown reading
+        {false, true, 345.10, 0.05, true},    // the rolling window breached
     };
     for (const auto& c : resets) {
         int streak = 0;
         for (int i = 0; i < kUnvaluableLiftStreak - 1; ++i) {
-            (void)evaluate_unvaluable_lift(true, true, false, false, 345.10,
-                                           0.05, 0.25, false, streak);
+            (void)evaluate_unvaluable_lift(true, true, false, false, true,
+                                           345.10, 0.05, 0.25, false, streak);
         }
         EXPECT_EQ(streak, kUnvaluableLiftStreak - 1);
         EXPECT_FALSE(evaluate_unvaluable_lift(true, true, false, c.unvaluable,
-                                              c.peak, c.dd, 0.25, c.breached,
-                                              streak).clear_latch);
+                                              c.live, c.peak, c.dd, 0.25,
+                                              c.breached, streak).clear_latch);
         EXPECT_EQ(streak, 0);
     }
 }
+
+// ----------------------------------------------------------------------------
+// [S27-LIFT review] The engine wiring, pinned by scanning engine.cpp (xop_tests
+// constructs no Engine; see engine_source_scan.hpp).
+// ----------------------------------------------------------------------------
+
+namespace s27_scan {
+using xop_tests::engine_scan::count_of;
+using xop_tests::engine_scan::function_body;
+using xop_tests::engine_scan::position_of;
+using xop_tests::engine_scan::read_engine_cpp;
+using xop_tests::engine_scan::squeeze;
+constexpr std::size_t npos = std::string::npos;
+const char* const kBeat =
+    "asio::awaitable<void> Engine::on_new_block_coro(BlockHeight block_height)";
+const char* const kStep13 = "void Engine::step_check_alerts(BlockHeight block_height)";
+}  // namespace s27_scan
+
+TEST(S27LiftWiring, EveryPeakDiscardMarksTheReanchorPending)
+{
+    using namespace s27_scan;
+    const std::string all = squeeze(read_engine_cpp());
+    const std::size_t discards = count_of(all, "peak_equity_hwm_usd_ = 0.0;");
+    EXPECT_EQ(discards, 5u);
+    EXPECT_EQ(count_of(all, "peak_equity_hwm_usd_ = 0.0; flow_reanchor_pending_ = true;"),
+              discards);
+}
+
+TEST(S27LiftWiring, TheReanchorRunsBeforeEachFailClosedCheck)
+{
+    using namespace s27_scan;
+    const std::string raw = read_engine_cpp();
+    const std::string beat = function_body(raw, kBeat);
+    ASSERT_FALSE(beat.empty());
+    const auto seed = position_of(beat,
+        "peak_equity_hwm_usd_ = std::max(peak_equity_hwm_usd_, pre_trade_equity);");
+    const auto reanchor = position_of(beat, "reanchor_peak_after_flow(pre_trade_equity,");
+    const auto latch = position_of(beat, "if (risk::unvaluable_book_must_fail_closed(");
+    ASSERT_NE(seed, npos);
+    ASSERT_NE(reanchor, npos);
+    ASSERT_NE(latch, npos);
+    EXPECT_LT(seed, reanchor);
+    EXPECT_LT(reanchor, latch);
+
+    const std::string step = function_body(raw, kStep13);
+    ASSERT_FALSE(step.empty());
+    const auto s_seed = position_of(step,
+        "if (valuation_authoritative) { peak_equity_hwm_usd_ = std::max(peak_equity_hwm_usd_, equity_usd); }");
+    const auto s_reanchor = position_of(step, "reanchor_peak_after_flow(equity_usd,");
+    const auto s_check = position_of(step,
+        "const bool unvaluable_now = risk::unvaluable_book_must_fail_closed(");
+    ASSERT_NE(s_seed, npos);
+    ASSERT_NE(s_reanchor, npos);
+    ASSERT_NE(s_check, npos);
+    EXPECT_LT(s_seed, s_reanchor);
+    EXPECT_LT(s_reanchor, s_check);
+}
+
+TEST(S27LiftWiring, OwnershipIsTakenOnlyWhereTheCheckSetsTheLatch)
+{
+    using namespace s27_scan;
+    const std::string step = function_body(read_engine_cpp(), kStep13);
+    ASSERT_FALSE(step.empty());
+    // [review] Step 13's report of a pre-trade latch takes no ownership.
+    const auto edge = position_of(step, "const bool s27_takes_latch = !breaker_pause_active_;");
+    const auto take = position_of(step,
+        "if (s27_takes_latch) { unvaluable_latched_ = true; unvaluable_lift_streak_ = 0; }");
+    ASSERT_NE(edge, npos);
+    ASSERT_NE(take, npos);
+    EXPECT_LT(edge, take);
+    EXPECT_EQ(count_of(step, "unvaluable_latched_ = true;"), 1u);
+}
+
+TEST(S27LiftWiring, EveryOtherBreakerRevokesTheLiftsOwnership)
+{
+    using namespace s27_scan;
+    const std::string raw = read_engine_cpp();
+    const std::string ledger = function_body(raw,
+        "void Engine::step_check_ledger_invariant(BlockHeight block_height)");
+    ASSERT_FALSE(ledger.empty());
+    // The ledger escalation revokes beside the window's revoke, ahead of its
+    // own latch transition -- so on every escalation, latched or not.
+    // (Positions, not adjacency: comments are not stripped by the scan.)
+    const auto l_window = position_of(ledger, "window_loss_latched_ = false;");
+    const auto l_revoke = position_of(ledger, "unvaluable_latched_ = false;");
+    const auto l_edge = position_of(ledger, "if (!breaker_pause_active_) {");
+    ASSERT_NE(l_window, npos);
+    ASSERT_NE(l_revoke, npos);
+    ASSERT_NE(l_edge, npos);
+    EXPECT_LT(l_window, l_revoke);
+    EXPECT_LT(l_revoke, l_edge);
+
+    const std::string step = function_body(raw, kStep13);
+    // The max-drawdown breach, on every breached evaluation: inside the
+    // breach branch, outside its transition guard, ahead of first_trip.
+    const auto breach = position_of(step, "if (drawdown_frac > max_drawdown_frac_) {");
+    ASSERT_NE(breach, npos);
+    const std::string from_breach = step.substr(breach);
+    const auto d_revoke = position_of(from_breach, "unvaluable_latched_ = false;");
+    const auto d_first = position_of(from_breach, "if (first_trip) {");
+    ASSERT_NE(d_revoke, npos);
+    ASSERT_NE(d_first, npos);
+    EXPECT_LT(d_revoke, d_first);
+    EXPECT_LT(position_of(from_breach, "if (!breaker_pause_active_) {"), d_revoke)
+        << "after the transition-guarded latch, not inside it";
+    // The rolling-window breach.
+    EXPECT_NE(position_of(step,
+                  "window_breached_now = true; unvaluable_latched_ = false;"),
+              npos);
+}
+
+TEST(S27LiftWiring, TheLiftNeedsALivePriceAndKeepsTheLossWindow)
+{
+    using namespace s27_scan;
+    const std::string step = function_body(read_engine_cpp(), kStep13);
+    const auto lift = position_of(step, "const auto lift = risk::evaluate_unvaluable_lift(");
+    ASSERT_NE(lift, npos);
+    EXPECT_NE(position_of(step,
+                  "unvaluable_now, valuation_any_live_, peak_equity_hwm_usd_, dd_now,"),
+              npos);
+    // Nothing after the lift restarts the rolling window.
+    const std::string tail = step.substr(lift);
+    EXPECT_EQ(count_of(tail, "pnl_window_usd_.clear();"), 0u);
+    EXPECT_NE(position_of(tail, "alerts_->send_alert(AlertRule::BreakerLifted,"), npos);
+}
+

@@ -313,6 +313,8 @@ MarketDataConfig market_data_config_from(const AppConfig& cfg)
         cfg.market_data.book_side_anchor_band_ratio;
     md_cfg.book_side_agree_max_spread_bps =
         cfg.market_data.book_side_agree_max_spread_bps;
+    md_cfg.valuation_quiet_book_max_anchor_dev_bps =
+        cfg.market_data.valuation_quiet_book_max_anchor_dev_bps;
     // [S33 2026-09-12] ...and the per-pair overrides of it.  ONE feed serves
     // every pair, so without this the line above is a bot-wide retune however
     // local the operator's intent was.  Populated for EVERY pair, not just
@@ -21981,6 +21983,10 @@ double Engine::compute_portfolio_equity_usd(BlockHeight current_block)
     // That is the carry mechanism doing its job, and it is the difference
     // between a gap the engine is bridging and an outage it cannot see past.
     bool any_fresh_carry_bridging = false;
+    // [S27-LIFT review] A held asset with a route but no price at all, and
+    // the USD value riding carries past their TTL.
+    bool   any_never_valued    = false;
+    double expired_carry_usd   = 0.0;
     for (const auto& rec : inventory_->get_all_records()) {
         if (rec.total_quantity <= 0) continue;
         ++held_count;
@@ -22068,6 +22074,7 @@ double Engine::compute_portfolio_equity_usd(BlockHeight current_block)
                 }
             } else if (!have_carry) {
                 degraded = true;
+                any_never_valued = true;
                 // Warn, not debug: this is the signature of the 2026-08-25
                 // incident and it stayed invisible in the logs while the
                 // breakers sat inert.  Once per asset per process -- the
@@ -22088,6 +22095,7 @@ double Engine::compute_portfolio_equity_usd(BlockHeight current_block)
                 if (lb == last_asset_live_block_.end()
                     || risk::carry_expired(current_block, lb->second, ttl)) {
                     degraded = true;
+                    expired_carry_usd += in.units * in.last_usd_per_unit;
                     spdlog::debug("[Engine] [S20] carry for {} exceeds "
                                   "{} blocks without a live print -- "
                                   "equity degraded this cycle",
@@ -22136,6 +22144,12 @@ double Engine::compute_portfolio_equity_usd(BlockHeight current_block)
         // read as a crash".
         valuation_all_unpriced_ =
             (held_count > 0 && live_count == 0 && !any_fresh_carry_bridging);
+        // [S27-LIFT review] What the flow re-anchor and the unvaluable-book
+        // lift need beyond that: a LIVE price this cycle, not a carry inside
+        // its TTL, and no held asset that has never been valued.
+        valuation_any_live_          = (live_count > 0);
+        valuation_never_valued_held_ = any_never_valued;
+        valuation_expired_carry_usd_ = expired_carry_usd;
         // Needed by the fail-closed predicate to tell "no peak because the
         // book is empty" -- honest and harmless -- from "no peak while
         // holding", which is the unprotected state.
@@ -27348,7 +27362,9 @@ void Engine::step_update_pnl(BlockHeight block_height)
                 // Only marks valuation would use: a graded mid, else the
                 // trusted fair value. A dislocated book price could otherwise
                 // plant a fictitious peak, and its correction read as a loss.
-                double mid = market_data_->mid_valuation_grade(pair.name)
+                // [QUIET-BOOK review] The strict grade: a quiet book an
+                // opted-in pair may value equity from is not a live mark.
+                double mid = market_data_->mid_live_grade(pair.name)
                     ? market_data_->get_mid_price(pair.name) : 0.0;
                 if (!(mid > 0.0)) {
                     if (const auto fv = market_data_->get_fair_value(pair.name)) {
@@ -27793,6 +27809,12 @@ void Engine::step_check_alerts(BlockHeight block_height)
     // operator simply never hears that the engine stopped.
     if ((unvaluable_now && !breaker_pause_active_)
         || unvaluable_report_pending_) {
+        // [S27-LIFT review] Whether this branch SETS the latch, rather than
+        // reporting one the pre-trade check set: only then does it take
+        // ownership. A ledger escalation between the two (it runs before
+        // Step 13) revoked that ownership, and the report must not hand the
+        // ledger's pause back to the lift.
+        const bool s27_takes_latch = !breaker_pause_active_;
         unvaluable_report_pending_ = false;
         breaker_pause_active_ = true;
         // [S33 2026-09-05] Same escalation rule as the ledger and drawdown
@@ -27800,10 +27822,13 @@ void Engine::step_check_alerts(BlockHeight block_height)
         // by the loss window going quiet, so the rolling-window cooldown must
         // not own this latch.
         window_loss_latched_ = false;
-        // [S27-LIFT 2026-11-29] ...and this check does: the pause lifts
-        // itself once the book is valued again (see the end of this step).
-        unvaluable_latched_ = true;
-        unvaluable_lift_streak_ = 0;
+        // [S27-LIFT 2026-11-29] ...and this check does, when it set the
+        // latch (the pre-trade site took it already): the pause lifts itself
+        // once the book is valued again (see the end of this step).
+        if (s27_takes_latch) {
+            unvaluable_latched_ = true;
+            unvaluable_lift_streak_ = 0;
+        }
         state_->set_status(BotStatus::Paused);
         if (valuation_all_unpriced_) {
             spdlog::error("[Engine] Step 13: [S27] NO held asset has a "
@@ -27812,14 +27837,20 @@ void Engine::step_check_alerts(BlockHeight block_height)
                           "(S32), so the drawdown breaker is comparing an "
                           "unmoving equity against a frozen peak (${:.2f}) "
                           "and cannot detect a loss.  Engine PAUSED "
-                          "(fail-closed).  Manual intervention required.",
-                          equity_usd, peak_equity_hwm_usd_);
+                          "(fail-closed).  [S27-LIFT] It resumes by itself "
+                          "after {} valued heartbeats unless another breaker "
+                          "trips meanwhile; then it waits for the operator.",
+                          equity_usd, peak_equity_hwm_usd_,
+                          risk::kUnvaluableLiftStreak);
         } else {
             spdlog::error("[Engine] Step 13: [S27] valuation is INCOMPLETE and "
                           "no equity peak was ever established, so the drawdown "
                           "breaker cannot fire against a zero peak (equity "
-                          "${:.2f}).  Engine PAUSED (fail-closed).  Manual "
-                          "intervention required.", equity_usd);
+                          "${:.2f}).  Engine PAUSED (fail-closed).  "
+                          "[S27-LIFT] It resumes by itself after {} valued "
+                          "heartbeats unless another breaker trips meanwhile; "
+                          "then it waits for the operator.", equity_usd,
+                          risk::kUnvaluableLiftStreak);
         }
         if (alerts_) {
             alerts_->send_alert(
@@ -28184,7 +28215,10 @@ void Engine::step_check_alerts(BlockHeight block_height)
                                      ? " -- auto-resuming trading"
                                      : " (operator pause flag still set -- status stays Paused)");
                     if (alerts_) {
-                        alerts_->send_alert(AlertRule::CircuitBreaker,
+                        // [S27-LIFT review] Its own rule: a resume notice on
+                        // CircuitBreaker took that rule's 60 s slot and could
+                        // swallow the alert of a pause right after it.
+                        alerts_->send_alert(AlertRule::BreakerLifted,
                             cooldown.set_running
                                 ? std::string("Rolling-window loss normalized -- engine "
                                               "auto-resumed trading")
@@ -28207,14 +28241,17 @@ void Engine::step_check_alerts(BlockHeight block_height)
             : 0.0;
         const auto lift = risk::evaluate_unvaluable_lift(
             breaker_pause_active_, unvaluable_latched_, gui_pause_active_,
-            unvaluable_now, peak_equity_hwm_usd_, dd_now, max_drawdown_frac_,
-            window_breached_now, unvaluable_lift_streak_);
+            unvaluable_now, valuation_any_live_, peak_equity_hwm_usd_, dd_now,
+            max_drawdown_frac_, window_breached_now, unvaluable_lift_streak_);
         if (lift.clear_latch) {
             breaker_pause_active_ = false;
             unvaluable_latched_   = false;
             window_loss_latched_  = false;
             breaker_skip_warned_  = false;
-            pnl_window_usd_.clear();
+            // [review] The rolling window is deliberately NOT restarted: an
+            // S27 pause is not a window pause, the window was fed all through
+            // it and was unbreached on every heartbeat of the lift's streak,
+            // and a loss that spans the pause must still count.
             if (lift.set_running) {
                 state_->set_status(BotStatus::Running);
             }
@@ -28227,7 +28264,7 @@ void Engine::step_check_alerts(BlockHeight block_height)
                              ? " -- auto-resuming trading"
                              : " (operator pause flag still set -- status stays Paused)");
             if (alerts_) {
-                alerts_->send_alert(AlertRule::CircuitBreaker,
+                alerts_->send_alert(AlertRule::BreakerLifted,
                     lift.set_running
                         ? std::string("Book valued again -- unvaluable-book pause "
                                       "lifted, engine auto-resumed trading")
@@ -28244,14 +28281,23 @@ void Engine::step_check_alerts(BlockHeight block_height)
 void Engine::reanchor_peak_after_flow(double equity_usd, const char* where)
 {
     if (risk::flow_reanchor_may_seed(flow_reanchor_pending_, peak_equity_hwm_usd_,
-                                     equity_usd, valuation_all_unpriced_)) {
+                                     equity_usd, valuation_any_live_,
+                                     valuation_never_valued_held_)) {
         peak_equity_hwm_usd_ = equity_usd;
-        spdlog::info("[Engine] [S27-LIFT] drawdown peak re-anchored at ${:.2f} {} "
-                     "after a booked flow{} -- both breakers stay armed",
-                     equity_usd, where,
-                     valuation_degraded_
-                         ? ", from a valuation that rides a carried price"
-                         : "");
+        if (valuation_degraded_) {
+            // [review] Say how much of the new peak rests on old prices: a
+            // carried price is the asset's USD value at its last live print,
+            // so it drifts from today's by as much as its market has since.
+            spdlog::info("[Engine] [S27-LIFT] drawdown peak re-anchored at "
+                         "${:.2f} {} after a booked flow, from a valuation in "
+                         "which ${:.2f} rides prices carried past their TTL "
+                         "-- both breakers stay armed", equity_usd, where,
+                         valuation_expired_carry_usd_);
+        } else {
+            spdlog::info("[Engine] [S27-LIFT] drawdown peak re-anchored at "
+                         "${:.2f} {} after a booked flow -- both breakers stay "
+                         "armed", equity_usd, where);
+        }
     }
     if (peak_equity_hwm_usd_ > 0.0) {
         flow_reanchor_pending_ = false;
@@ -31250,7 +31296,10 @@ asio::awaitable<void> Engine::step_observe_asset_pegs(BlockHeight block_height)
                     third_party ? static_cast<double>(snap.best_ask) : 0.0,
                     static_cast<double>(kMojosPerXch),
                     xch_base,
-                    snap.mid_valuation_grade,
+                    // [QUIET-BOOK review] The strict grade: a quiet book an
+                    // opted-in pair values equity from is no live evidence
+                    // of a peg.
+                    snap.mid_live_grade,
                     snap.bid_side_anchor_ok,
                     snap.ask_side_anchor_ok,
                     usd_anchor,
@@ -31282,7 +31331,7 @@ asio::awaitable<void> Engine::step_observe_asset_pegs(BlockHeight block_height)
                                   pair.name,
                                   risk::xch_anchor_is_circular_for(
                                       usd_anchor, a->asset_id),
-                                  snap.mid_valuation_grade,
+                                  snap.mid_live_grade,
                                   snap.bid_side_anchor_ok,
                                   snap.ask_side_anchor_ok,
                                   risk::to_string(usd_anchor.kind),

@@ -2884,6 +2884,11 @@ struct MarketDataSettings {
     /// effective value is the min() of the two.
     double book_side_agree_max_spread_bps{5000.0};
 
+    /// [QUIET-BOOK review 2026-11-29] How far (bps) an opted-in pair's QUIET
+    /// book (pairs[].valuation_quiet_book) may sit from its independent anchor
+    /// and still mark equity. Finite, >= 0; 0 denies every quiet book.
+    double valuation_quiet_book_max_anchor_dev_bps{500.0};
+
     /// Max spread (bps) for a sibling pair's book to serve as a leg of the
     /// triangulated implied cross.
     ///

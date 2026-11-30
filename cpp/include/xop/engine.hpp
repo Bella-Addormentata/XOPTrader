@@ -2587,9 +2587,14 @@ private:
     /// or by the breaker's probe.
     [[nodiscard]] bool wallet_step_may_run(std::string_view step);
 
-    /// Set by every RISK-BREAKER pause (max-drawdown, rolling-window loss,
-    /// ledger divergence) and never cleared at runtime: manual intervention
-    /// means a restart, matching the in-memory peak re-anchor semantics.
+    /// Set by every RISK-BREAKER pause: max drawdown and the rolling window
+    /// (Step 13), ledger divergence (step_check_ledger_invariant, before
+    /// Step 13) and the unvaluable book (S27, before trading and in Step 13).
+    /// [S27-LIFT 2026-11-29] Cleared at runtime in three places only: the
+    /// rolling-window cooldown and the unvaluable-book lift, each only while
+    /// it OWNS the latch (window_loss_latched_ / unvaluable_latched_), and
+    /// the operator's Resume in check_pause_flag while the drawdown is under
+    /// max_drawdown_frac_. Otherwise it holds until a restart.
     /// A separate flag because BotStatus is NOT a safe carrier for breaker
     /// state -- check_pause_flag() flips any Paused status back to Running
     /// when the GUI flag is removed, without knowing who owns the pause, so
@@ -2712,12 +2717,16 @@ private:
     bool window_loss_latched_{false};
 
     /// [S27-LIFT 2026-11-29] True only while `breaker_pause_active_` is OWNED
-    /// by the unvaluable-book check (S27, either site). That pause lifts
-    /// itself once the book is valued again (risk::evaluate_unvaluable_lift);
-    /// every other breaker that trips revokes this, as it revokes
-    /// `window_loss_latched_` -- the ledger, max-drawdown and rolling-window
-    /// escalations in Step 13 -- so the lift can never resume out from under
-    /// one of them. Cleared with the latch (operator Resume, a cooldown).
+    /// by the unvaluable-book check (S27). Taken only where that check SETS
+    /// the latch -- before trading, or in Step 13 on the false-to-true edge
+    /// -- never by Step 13's report of a pre-trade latch: a ledger escalation
+    /// in between (step_check_ledger_invariant runs before Step 13) must not
+    /// be handed back [review]. That pause lifts itself once the book is
+    /// valued again (risk::evaluate_unvaluable_lift); every other breaker
+    /// that trips revokes this, as it revokes `window_loss_latched_` -- the
+    /// ledger escalation, and the max-drawdown and rolling-window breaches
+    /// in Step 13 -- so the lift can never resume out from under one of
+    /// them. Cleared with the latch (operator Resume, the window cooldown).
     /// Invariant: false whenever `breaker_pause_active_` is false.
     bool unvaluable_latched_{false};
     /// [S27-LIFT] Consecutive valuable evaluations toward lifting that pause.
@@ -2735,6 +2744,17 @@ private:
     /// risk::flow_reanchor_may_seed allows; clears flow_reanchor_pending_
     /// once a peak exists. `where` names the call site for the log.
     void reanchor_peak_after_flow(double equity_usd, const char* where);
+
+    /// [S27-LIFT review] Set by compute_portfolio_equity_usd on heartbeat
+    /// calls, beside valuation_degraded_: at least one held asset had a LIVE
+    /// price (not a carry) on the last valuation; a held asset with a
+    /// pricing route has NEVER been valued (it counts $0); and the USD value
+    /// of held assets riding a carry past its TTL. The first two gate the
+    /// flow re-anchor and the unvaluable-book lift; the third is logged at a
+    /// re-anchor, as the part of the new peak that rests on old prices.
+    bool   valuation_any_live_{false};
+    bool   valuation_never_valued_held_{false};
+    double valuation_expired_carry_usd_{0.0};
 
     /// [S17 2026-08-23] Last depeg status logged per pair, so Step 3 logs
     /// transitions at full severity and ongoing states at debug.

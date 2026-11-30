@@ -712,6 +712,69 @@ TEST(MidGateIngestTest, AnOptedInQuietBookKeepsMarkingEquity) {
     feed.refresh({pair});
     EXPECT_TRUE(feed.mid_valuation_grade(pair))
         << "an opted-in quiet book may still mark equity";
+    // [review] ...but it is no live evidence: the peg watcher and the revive
+    // loss budget read the strict grade.
+    EXPECT_FALSE(feed.mid_live_grade(pair));
+}
+
+TEST(MidGateIngestTest, AQuietBookWhoseLastFetchIsStaleCannotMarkEquity) {
+    auto cfg = gate_cfg();
+    cfg.set_valuation_quiet_book_for("BYC/wUSDC.b");
+    cfg.stale_threshold = std::chrono::minutes(-1);   // every fetch is stale
+    State state;
+    MarketDataFeed feed(cfg, state);
+    const std::string pair = "BYC/wUSDC.b";
+
+    feed.ingest_block_height(100);
+    feed.ingest_reference_anchor(pair, 0.0, /*peg_target=*/1.0);
+    const std::vector<CompetingOffer> quiet{
+        mk_offer("b1", Side::Bid, 0.995, 5'000'000),
+        mk_offer("a1", Side::Ask, 1.005, 5'000'000),
+    };
+    for (int i = 0; i < 62; ++i) {
+        feed.ingest_competing_offers(pair, quiet, {}, 1'000, 1'000);
+    }
+    feed.refresh({pair});
+    ASSERT_GT(feed.get_mid_price(pair), 0.0) << "the mid still publishes";
+    EXPECT_FALSE(feed.mid_valuation_grade(pair))
+        << "a quiet book whose last filtered fetch is stale must not mark equity";
+}
+
+TEST(MidGateIngestTest, AQuietBookMustSitNearItsAnchorNotJustInsideTheGatesBand) {
+    // [review] The gate's band is 3x by default; a stuck listing 4% off the
+    // peg is inside it, and more than 300 bps from the anchor here.
+    auto cfg = gate_cfg();
+    cfg.set_valuation_quiet_book_for("BYC/wUSDC.b");
+    cfg.valuation_quiet_book_max_anchor_dev_bps = 300.0;
+    State state;
+    MarketDataFeed feed(cfg, state);
+    const std::string pair = "BYC/wUSDC.b";
+
+    feed.ingest_block_height(100);
+    feed.ingest_reference_anchor(pair, 0.0, /*peg_target=*/1.0);
+    const std::vector<CompetingOffer> off{
+        mk_offer("b1", Side::Bid, 1.035, 5'000'000),
+        mk_offer("a1", Side::Ask, 1.045, 5'000'000),
+    };
+    for (int i = 0; i < 62; ++i) {
+        feed.ingest_competing_offers(pair, off, {}, 1'000, 1'000);
+    }
+    feed.refresh({pair});
+    ASSERT_GT(feed.get_mid_price(pair), 0.0) << "inside the gate's band: it publishes";
+    EXPECT_FALSE(feed.mid_valuation_grade(pair)) << "but ~400 bps off its anchor";
+
+    // Within the allowance it grades again.
+    auto near_cfg = cfg;
+    near_cfg.valuation_quiet_book_max_anchor_dev_bps = 500.0;
+    State near_state;
+    MarketDataFeed near_feed(near_cfg, near_state);
+    near_feed.ingest_block_height(100);
+    near_feed.ingest_reference_anchor(pair, 0.0, /*peg_target=*/1.0);
+    for (int i = 0; i < 62; ++i) {
+        near_feed.ingest_competing_offers(pair, off, {}, 1'000, 1'000);
+    }
+    near_feed.refresh({pair});
+    EXPECT_TRUE(near_feed.mid_valuation_grade(pair));
 }
 
 TEST(MidGateIngestTest, TheQuietBookOptInIsThePairsOwn) {

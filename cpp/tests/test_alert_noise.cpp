@@ -317,6 +317,17 @@ TEST(AlertManager, SwitchingTelegramOnOrToAnotherChatReArmsTheLatches)
     EXPECT_EQ(alerts.delivery_epoch(), 2U);
 }
 
+TEST(AlertRules, ABreakerLiftingItselfIsNewsOfItsOwnThatNoCooldownDrops)
+{
+    // [S27-LIFT review] A resume notice on CircuitBreaker took that rule's 60 s
+    // slot, and the alert of a pause one heartbeat later was dropped.
+    EXPECT_EQ(xop::tier_for_rule(xop::AlertRule::BreakerLifted), xop::AlertTier::WARNING);
+    EXPECT_STREQ(xop::to_string(xop::AlertRule::BreakerLifted), "BreakerLifted");
+    EXPECT_TRUE(xop::alert_rule_skips_cooldown(xop::AlertRule::BreakerLifted));
+    EXPECT_FALSE(xop::alert_rule_skips_cooldown(xop::AlertRule::CircuitBreaker))
+        << "the ledger pause alert re-sends every heartbeat while it holds";
+}
+
 TEST(AlertRules, HedgeImbalanceIsAWarningOfItsOwn)
 {
     EXPECT_EQ(xop::tier_for_rule(xop::AlertRule::HedgeImbalance), xop::AlertTier::WARNING);

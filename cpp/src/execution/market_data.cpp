@@ -703,6 +703,7 @@ void MarketDataFeed::withdraw_reference_and_mid(const std::string& pair_name)
     ps.cex_updated_at      = Timestamp{};
     ps.mid_price           = 0.0;
     ps.mid_valuation_grade = false;
+    ps.mid_live_grade      = false;
     ps.mid_synthetic       = false;
     publish_snapshot(ps);
 }
@@ -1169,6 +1170,16 @@ bool MarketDataFeed::mid_valuation_grade(const std::string& pair_name) const {
         return false;
     }
     return it->second.mid_valuation_grade;
+}
+
+bool MarketDataFeed::mid_live_grade(const std::string& pair_name) const {
+    std::shared_lock lock(mtx_pairs_);
+
+    auto it = pairs_.find(pair_name);
+    if (it == pairs_.end()) {
+        return false;
+    }
+    return it->second.mid_live_grade;
 }
 
 bool MarketDataFeed::book_evidence_fresh(const std::string& pair_name) const {
@@ -1824,6 +1835,7 @@ void MarketDataFeed::apply_mid_gate(PairState& ps, const MarketDataConfig& cfg)
         }
         ps.mid_price           = 0.0;
         ps.mid_valuation_grade = false;
+        ps.mid_live_grade      = false;
         return;
     }
 
@@ -2069,15 +2081,30 @@ void MarketDataFeed::apply_mid_gate(PairState& ps, const MarketDataConfig& cfg)
     // which has already refused a mid outside the anchor band. Valuation
     // only: dex_fresh / dex_fresh_grade, which the gate and quoting read,
     // are unchanged.
+    //
+    // [review] And NEAR that anchor: within
+    // valuation_quiet_book_max_anchor_dev_bps of the one the gate chose (it
+    // never reads the pair's own book). The gate's band is wide by design,
+    // and a stuck listing would otherwise mark equity anywhere inside it.
+    const bool quiet_book_near_anchor = ps.mid_price > 0.0
+        && anchor.value > 0.0 && std::isfinite(anchor.value)
+        && std::abs(std::log(ps.mid_price / anchor.value)) * 10000.0
+               <= cfg.valuation_quiet_book_max_anchor_dev_bps;
     const bool quiet_book_grade = cfg.valuation_quiet_book_for(ps.pair_name)
         && ps.bbo_from_filtered_book
         && ps.ob_updated_at != Timestamp{}
         && now - ps.ob_updated_at <= cfg.stale_threshold
-        && ps.bbo_filter_had_independent_anchor;
-    ps.mid_valuation_grade = ps.mid_price > 0.0
+        && ps.bbo_filter_had_independent_anchor
+        && quiet_book_near_anchor;
+    const bool graded_base = ps.mid_price > 0.0
         && !ps.mid_synthetic
-        && book_side_safe
-        && ((book_two_sided && (dex_fresh_grade || quiet_book_grade)) || cex_fresh);
+        && book_side_safe;
+    // [review] The strict grade stays its own flag for the readers that need
+    // live evidence (the peg-suspension observer, the revive loss budget).
+    ps.mid_live_grade = graded_base
+        && ((book_two_sided && dex_fresh_grade) || cex_fresh);
+    ps.mid_valuation_grade = ps.mid_live_grade
+        || (graded_base && book_two_sided && quiet_book_grade);
 }
 
 void MarketDataFeed::ingest_reference_anchor(const std::string& pair_name,
@@ -2276,6 +2303,7 @@ void MarketDataFeed::publish_snapshot(const PairState& ps) {
     // struct default is true only so hand-built snapshots keep their
     // pre-S20 behaviour.
     snap.mid_valuation_grade = ps.mid_valuation_grade;
+    snap.mid_live_grade      = ps.mid_live_grade;
     snap.mid_synthetic       = ps.mid_synthetic && ps.mid_price > 0.0;
     snap.dex_print_age       = ps.dex_print_age;
     snap.is_stale            = ps.is_stale;

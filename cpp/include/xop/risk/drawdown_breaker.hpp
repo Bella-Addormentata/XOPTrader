@@ -320,27 +320,37 @@ inline constexpr double kWindowAnchorFallbackUsd = 1.50;
 /// After a booked flow discarded the peak, may this valuation seed it again
 /// although it is not authoritative (a held asset rides an expired carry)?
 ///
-/// Yes, once, when something in the book is priced: the carried prices are
-/// the ones the frozen peak was being compared with until the flow, and a
-/// peak from them keeps both breakers armed, where a zero peak leaves the
-/// drawdown breaker unable to fire and pauses the engine (S27). Not when
-/// nothing is priced (`all_held_assets_unpriced`): that book cannot be
-/// valued at all, and the S27 pause is right.
+/// Yes, once, when the book is being valued: at least one held asset has a
+/// LIVE price this heartbeat (`valued_live`), and none has never been valued
+/// (`held_asset_never_valued`). The carried prices are the ones the frozen
+/// peak was being compared with until the flow, and a peak from them keeps
+/// both breakers armed, where a zero peak leaves the drawdown breaker unable
+/// to fire and pauses the engine (S27).
+///
+/// [review] Not on carries alone: a carry still inside its TTL keeps
+/// `all_held_assets_unpriced` false with nothing live at all, and one live
+/// tick of an outage would then seed a peak from frozen values. And not over
+/// a never-valued holding: it counts $0, so the peak would leave it out --
+/// the 2026-08-25 partial-book peak -- and nothing would raise the peak when
+/// it is first priced while another asset keeps the valuation degraded. The
+/// zero-peak pause then holds, as before, until that asset has a price.
 [[nodiscard]] constexpr bool flow_reanchor_may_seed(
     bool   flow_reanchor_pending,
     double peak_equity_usd,
     double equity_usd,
-    bool   all_held_assets_unpriced) noexcept
+    bool   valued_live,
+    bool   held_asset_never_valued) noexcept
 {
     return flow_reanchor_pending
         && !(peak_equity_usd > 0.0)
         && equity_usd > 0.0                                       // NaN fails
         && equity_usd < std::numeric_limits<double>::infinity()
-        && !all_held_assets_unpriced;
+        && valued_live
+        && !held_asset_never_valued;
 }
 
-/// Consecutive valuable evaluations required to lift an unvaluable-book
-/// pause: the same debounce as the valuation authority gate's re-arm.
+/// Consecutive valued heartbeats required to lift an unvaluable-book pause:
+/// the same count as the valuation authority gate's re-arm.
 inline constexpr int kUnvaluableLiftStreak = 10;
 
 /// What the unvaluable-book lift decided this heartbeat.
@@ -355,12 +365,14 @@ struct UnvaluableLiftDecision {
 /// One heartbeat of the unvaluable-book lift.
 ///
 /// Lifts only a pause the unvaluable-book check OWNS (`unvaluable_latched`):
-/// every other breaker that trips -- max drawdown, ledger divergence, the
+/// every other breaker that trips -- ledger divergence, max drawdown, the
 /// rolling window -- revokes that ownership, as it revokes the window's, so
 /// this can never resume out from under one of them. And only after
-/// kUnvaluableLiftStreak consecutive heartbeats on which the book is
-/// valuable (`!unvaluable_now`, with a peak), the drawdown is under its
-/// threshold and the rolling window is not breached.
+/// kUnvaluableLiftStreak consecutive heartbeats on which the book is valued:
+/// a LIVE price for at least one held asset (`valued_live` -- a carry still
+/// inside its TTL is not enough [review]), not unvaluable (`unvaluable_now`,
+/// so a peak), the drawdown under its threshold, and the rolling window not
+/// breached.
 ///
 /// `lift_streak` is the engine's persistent counter, updated in place.
 [[nodiscard]] inline UnvaluableLiftDecision evaluate_unvaluable_lift(
@@ -368,6 +380,7 @@ struct UnvaluableLiftDecision {
     bool   unvaluable_latched,
     bool   gui_pause_active,
     bool   unvaluable_now,
+    bool   valued_live,
     double peak_equity_usd,
     double drawdown_frac,
     double max_drawdown_frac,
@@ -378,7 +391,7 @@ struct UnvaluableLiftDecision {
         lift_streak = 0;   // not this check's pause: no streak toward lifting it
         return {};
     }
-    if (unvaluable_now || !(peak_equity_usd > 0.0)
+    if (unvaluable_now || !valued_live || !(peak_equity_usd > 0.0)
         || !(drawdown_frac < max_drawdown_frac)   // NaN-safe: resets
         || window_breached) {
         lift_streak = 0;
