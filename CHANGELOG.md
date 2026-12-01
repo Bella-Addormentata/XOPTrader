@@ -7,7 +7,9 @@ Versioning follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
-### Settings: config.yaml edited outside the app is kept and taken up
+## [0.10.59] — 2026-11-30 — an options top-up no longer leaves the engine paused, DBX valued from a quiet book, config.yaml edits outside the app kept and taken up, no console windows from the GUI, and options listings no longer refused through a slow heartbeat
+
+### Settings: config.yaml edited outside the app is kept and taken up (#267)
 
 - **A Settings save keeps what changed in config.yaml beside it.** The page
   read the file once and wrote back what it had read, with its edits on top,
@@ -27,7 +29,7 @@ Versioning follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   and the Options page says why. The app's own writes (Settings, the Wallet
   tab's Apply) are not mistaken for outside edits.
 
-### No more console windows flashing up from the GUI
+### No more console windows flashing up from the GUI (#267)
 
 - **The console programs the GUI starts get no window.** The options book
   checks that the engine is stopped before every listing it signs, and on
@@ -37,7 +39,7 @@ Versioning follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   goes for the startup scans (`powershell`) and `chia keys show`. A test now
   checks that every console program the GUI starts is started without one.
 
-### Engine: an options top-up no longer leaves it paused
+### Engine: an options top-up no longer leaves it paused (#268)
 
 On 2026-11-29 at 21:25 CT the options book topped its address up (30.02 XCH
 and 60 wUSDC.b). The engine booked that as external capital and, as on every
@@ -74,7 +76,7 @@ nothing lifted the pause; Resume re-paused at once.
   strict grade (`mid_live_grade`). Applies at each config reload; add it with
   the GUI stopped.
 
-### Options: listings are no longer refused through a slow heartbeat
+### Options: listings are no longer refused through a slow heartbeat (#266)
 
 - **The engine publishes every refresh of its fence list**, not only the one
   at the start of a heartbeat. Its wallet client already refreshed the list
