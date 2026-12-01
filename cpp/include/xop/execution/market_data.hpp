@@ -554,6 +554,35 @@ struct MarketDataConfig {
                    ? book_side_agree_max_spread_bps
                    : it->second;
     }
+
+    /// [QUIET-BOOK 2026-11-29] Pairs whose QUIET book may still mark equity
+    /// (PairConfig::valuation_quiet_book), keyed by name. Shared, not copied,
+    /// for the same reason as the map above; null means "none".
+    std::shared_ptr<const std::unordered_set<std::string>> valuation_quiet_book_pairs;
+
+    /// Record one pair as opted in. Copy-on-write, as above.
+    void set_valuation_quiet_book_for(const std::string& pair_name)
+    {
+        auto next = valuation_quiet_book_pairs
+            ? std::make_shared<std::unordered_set<std::string>>(*valuation_quiet_book_pairs)
+            : std::make_shared<std::unordered_set<std::string>>();
+        next->insert(pair_name);
+        valuation_quiet_book_pairs = std::move(next);
+    }
+
+    /// Whether @p pair_name's quiet book may mark equity.
+    [[nodiscard]] bool valuation_quiet_book_for(const std::string& pair_name) const
+    {
+        return valuation_quiet_book_pairs
+            && valuation_quiet_book_pairs->count(pair_name) > 0;
+    }
+
+    /// [QUIET-BOOK review] How far (bps, |ln(mid / anchor)|) an opted-in
+    /// pair's quiet book may sit from the independent anchor the published-
+    /// mid gate chose, and still mark equity. The gate's own band
+    /// (mid_anchor_band_ratio, 3x by default) is wide by design; a quiet book
+    /// is held nearer. 0 denies every quiet book.
+    double valuation_quiet_book_max_anchor_dev_bps{500.0};
 };
 
 // ---------------------------------------------------------------------------
@@ -735,6 +764,7 @@ struct PairState {
     // --- [S20] Gate outcome for the CURRENT published values ---
     double      last_accepted_mid{0.0};    // last mid that passed the gate
     bool        mid_valuation_grade{false};// see MarketSnapshot for semantics
+    bool        mid_live_grade{false};     // [QUIET-BOOK] see MarketSnapshot
     bool        mid_synthetic{false};      // [SYNTH] see MarketSnapshot::mid_synthetic
     bool        gate_reject_logged{false}; // warn-once per rejection episode
 
@@ -1068,6 +1098,10 @@ public:
     /// shared re-acquisition on the same thread self-deadlocks.  Read the
     /// State snapshot's mid_valuation_grade field from a callback instead.
     bool mid_valuation_grade(const std::string& pair_name) const;
+
+    /// [QUIET-BOOK review] MarketSnapshot::mid_live_grade: the grade without
+    /// the quiet-book allowance. Same locking caveat as mid_valuation_grade.
+    bool mid_live_grade(const std::string& pair_name) const;
 
     /// [S20] Whether this pair's CURRENT best bid/ask came from the
     /// dust-filtered third-party ingest (not the raw self-inclusive dexie

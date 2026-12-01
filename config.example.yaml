@@ -277,6 +277,24 @@ pairs:
     # market_data comment on book_side_agree_max_spread_bps before setting it.
     # book_side_agree_max_spread_bps_override: 1500.0      # [OPTIONAL, default: unset -> market_data.book_side_agree_max_spread_bps]
 
+    # -- A quiet book may still value this pair's asset [QUIET-BOOK] --
+    # A book whose mid has not moved in ~60 heartbeats (~20 minutes) counts as
+    # FROZEN and stops marking equity: an asset priced only through it rides
+    # its last price, and past risk.valuation_carry_ttl_blocks the valuation
+    # degrades (the peak freezes; with no peak at all the engine pauses).  A
+    # thin market such as XCH/DBX can sit on the same best bid and ask for
+    # hours.  true lets this pair's QUIET book keep marking equity while it is
+    # still two-sided, coherent, freshly fetched, inside the published-mid
+    # gate's band and within market_data.valuation_quiet_book_max_anchor_dev_bps
+    # of its independent anchor.  Equity only: for quoting the quiet book still
+    # stops counting as confirming evidence, and the peg watcher and the revive
+    # loss budget still treat it as not live.  Read at engine start and at each
+    # config reload (every Settings Save).  Add it with the GUI STOPPED: the
+    # Settings pairs table re-emits each pair from the dict it loaded, so a key
+    # added while the GUI runs is deleted on its next Save, and the running
+    # engine adopts that deletion at its next heartbeat.
+    # valuation_quiet_book: true                           # [OPTIONAL, default: false]
+
     # -- Per-pair 24h activity-adaptive controller --
     # See strategy.activity_adaptive_spacing for what the controller does.
     # The first three mirror their strategy-level namesakes and are unset by
@@ -1459,6 +1477,14 @@ market_data:
   # down entirely and the per-side band governs valuation alone, so turning
   # the bypass off can never black out valuation bot-wide.
   book_side_agree_max_spread_bps: 5000.0    # [OPTIONAL, default: 5000]
+
+  # [QUIET-BOOK] How far (bps, |ln(mid / anchor)|) a pair's QUIET book may sit
+  # from the independent anchor the published-mid gate chose and still mark
+  # equity, for the pairs that opt in (pairs[].valuation_quiet_book).  The
+  # gate's own band (mid_anchor_band_ratio, 3x) is wide by design; a book that
+  # has not moved in ~20 minutes is held nearer.  Finite, >= 0; 0 denies every
+  # quiet book.
+  valuation_quiet_book_max_anchor_dev_bps: 500.0  # [OPTIONAL, default: 500]
 
   implied_cross_max_leg_spread_bps: 1500.0  # [OPTIONAL, default: 1500]
                                             # Max spread for a book to serve as a

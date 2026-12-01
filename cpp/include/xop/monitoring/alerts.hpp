@@ -171,11 +171,20 @@ enum class AlertRule : std::uint8_t {
                                // which is CRITICAL tier and already carries
                                // three unrelated risk conditions.
 
-    HedgeImbalance       = 24  // [ALERT-NOISE] One pair's fills have been one-
+    HedgeImbalance       = 24, // [ALERT-NOISE] One pair's fills have been one-
                                // sided over the hedge-efficiency window
                                // (risk::NheWindow). A WARNING of its own:
                                // it used to go out as ExposureBreach, CRITICAL,
                                // on almost every fill.
+
+    BreakerLifted        = 25  // [S27-LIFT 2026-11-29] A breaker pause lifted
+                               // itself: the rolling-window cooldown, or the
+                               // unvaluable-book lift. Its own rule, not
+                               // CircuitBreaker: a resume notice there took
+                               // that rule's 60 s slot, and the alert of a
+                               // pause one heartbeat later was dropped.
+                               // Skips the cooldown: each send is one latch
+                               // clear, already debounced by its streak.
 };
 
 /// Human-readable label for logging.
@@ -183,7 +192,8 @@ const char* to_string(AlertRule rule) noexcept;
 
 /// [review #251] Rules that pace themselves and so skip the per-rule
 /// cooldown: ConfigReload (one per Save), PnlDrawdown (once per step of an
-/// episode) and HedgeImbalance (once per episode per pair).  A cooldown
+/// episode), HedgeImbalance (once per episode per pair) and BreakerLifted
+/// (once per latch clear).  A cooldown
 /// would drop the one message a latch has already decided is news.
 [[nodiscard]] bool alert_rule_skips_cooldown(AlertRule rule) noexcept;
 

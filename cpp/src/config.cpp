@@ -982,6 +982,12 @@ std::vector<PairConfig> parse_pairs(const YAML::Node& root)
             p.book_side_agree_max_spread_bps_override = agree_bps;
         }
 
+        // [QUIET-BOOK 2026-11-29] A quiet book may mark this pair's equity.
+        if (item["valuation_quiet_book"] && item["valuation_quiet_book"].IsDefined()
+            && !item["valuation_quiet_book"].IsNull()) {
+            p.valuation_quiet_book = item["valuation_quiet_book"].as<bool>();
+        }
+
         // [OFFER-EXPIRY] Per-pair expiry, in seconds.  Parsed through
         // int64_t so a negative literal is REJECTED rather than wrapping to
         // a four-billion-second expiry (CWE-681).
@@ -4244,6 +4250,15 @@ MarketDataSettings parse_market_data(const YAML::Node& root)
               cfg.book_side_anchor_band_ratio);
     read_dbl ("book_side_agree_max_spread_bps",
               cfg.book_side_agree_max_spread_bps);
+    // [QUIET-BOOK review] How near its anchor a quiet book must be.
+    read_dbl ("valuation_quiet_book_max_anchor_dev_bps",
+              cfg.valuation_quiet_book_max_anchor_dev_bps);
+    if (!std::isfinite(cfg.valuation_quiet_book_max_anchor_dev_bps)
+        || cfg.valuation_quiet_book_max_anchor_dev_bps < 0.0) {
+        throw ConfigError(sec + ".valuation_quiet_book_max_anchor_dev_bps must be "
+                          "a finite value >= 0 (basis points; 0 denies every "
+                          "quiet book)");
+    }
 
     // Validate ranges.
     if (cfg.whale_volume_fraction < 0.0 || cfg.whale_volume_fraction > 1.0) {

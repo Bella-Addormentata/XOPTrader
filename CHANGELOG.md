@@ -37,6 +37,43 @@ Versioning follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   goes for the startup scans (`powershell`) and `chia keys show`. A test now
   checks that every console program the GUI starts is started without one.
 
+### Engine: an options top-up no longer leaves it paused
+
+On 2026-11-29 at 21:25 CT the options book topped its address up (30.02 XCH
+and 60 wUSDC.b). The engine booked that as external capital and, as on every
+booked flow, discarded its drawdown peak to re-seed it from the next
+valuation. That valuation was not authoritative: DBX, a third of the book,
+had ridden its last price for hours because XCH/DBX's book never moved. The
+peak stayed at zero, the unvaluable-book check (S27) paused the engine, and
+nothing lifted the pause; Resume re-paused at once.
+
+- **After a booked flow, the peak is re-seeded even from a carried
+  valuation** (`risk::flow_reanchor_may_seed`), as long as some held asset has
+  a LIVE price that heartbeat and none has never been valued (it would count
+  $0 and be left out of the peak). Both breakers stay armed against it, and
+  the log says how much of the new peak rides prices past their TTL. A
+  restart's first valuation is clean; a mid-run flow's may not be for hours.
+- **The unvaluable-book pause lifts itself once the book is valued again**:
+  a live price, a peak, the drawdown under its threshold and the rolling
+  window quiet, for 10 heartbeats in a row (`risk::evaluate_unvaluable_lift`).
+  Only a pause that check owns, taken where it sets the latch: a ledger,
+  max-drawdown or rolling-window trip in the meantime revokes that, and the
+  pause then waits for the operator, as before. Under the operator's own
+  Pause the latch clears but the engine stays paused. The rolling window's
+  loss history is kept across the lift.
+- **A new `BreakerLifted` alert** for a pause lifting itself (the rolling-
+  window cooldown and the unvaluable-book lift), off the CircuitBreaker
+  rule's 60 s cooldown, so a resume notice can no longer swallow the alert
+  of a pause one heartbeat later.
+- **`pairs[].valuation_quiet_book`** (default false): a pair's QUIET book --
+  two-sided, coherent, freshly fetched, inside the published-mid gate's band
+  and within `market_data.valuation_quiet_book_max_anchor_dev_bps` (500 by
+  default) of its independent anchor, its mid unmoved for ~20 minutes -- may
+  still value its asset. For XCH/DBX, so DBX stops riding an expired carry.
+  Equity only: quoting, the peg watcher and the revive loss budget read the
+  strict grade (`mid_live_grade`). Applies at each config reload; add it with
+  the GUI stopped.
+
 ### Options: listings are no longer refused through a slow heartbeat
 
 - **The engine publishes every refresh of its fence list**, not only the one

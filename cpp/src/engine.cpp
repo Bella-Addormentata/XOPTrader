@@ -313,6 +313,8 @@ MarketDataConfig market_data_config_from(const AppConfig& cfg)
         cfg.market_data.book_side_anchor_band_ratio;
     md_cfg.book_side_agree_max_spread_bps =
         cfg.market_data.book_side_agree_max_spread_bps;
+    md_cfg.valuation_quiet_book_max_anchor_dev_bps =
+        cfg.market_data.valuation_quiet_book_max_anchor_dev_bps;
     // [S33 2026-09-12] ...and the per-pair overrides of it.  ONE feed serves
     // every pair, so without this the line above is a bot-wide retune however
     // local the operator's intent was.  Populated for EVERY pair, not just
@@ -325,6 +327,28 @@ MarketDataConfig market_data_config_from(const AppConfig& cfg)
                 md_pair_cfg.name,
                 *md_pair_cfg.book_side_agree_max_spread_bps_override);
         }
+    }
+    // [QUIET-BOOK 2026-11-29] ...and the pairs whose quiet book may still mark
+    // equity, gathered once and shared.
+    std::unordered_set<std::string> quiet_book_pairs;
+    for (const auto& md_pair_cfg : cfg.pairs) {
+        if (md_pair_cfg.valuation_quiet_book) {
+            quiet_book_pairs.insert(md_pair_cfg.name);
+        }
+    }
+    if (!quiet_book_pairs.empty()) {
+        if (!md_cfg.mid_gate_enabled) {
+            // [review] The quiet book is held near the anchor the gate
+            // chooses; with the gate off there is none, and the opt-in does
+            // nothing.
+            spdlog::warn("[Config] pairs[].valuation_quiet_book is set on {} "
+                         "pair(s) but market_data.mid_gate_enabled is false: a "
+                         "quiet book needs the gate's anchor, so it never marks "
+                         "equity", quiet_book_pairs.size());
+        }
+        md_cfg.valuation_quiet_book_pairs =
+            std::make_shared<const std::unordered_set<std::string>>(
+                std::move(quiet_book_pairs));
     }
     return md_cfg;
 }
@@ -5404,6 +5428,10 @@ asio::awaitable<void> Engine::on_new_block_coro(BlockHeight block_height)
         peak_equity_hwm_usd_ =
             std::max(peak_equity_hwm_usd_, pre_trade_equity);
     }
+    // [S27-LIFT 2026-11-29] After a booked flow discarded the peak, seed it
+    // from this valuation even when a carried price keeps it from being
+    // authoritative, so the check below does not pause a book being valued.
+    reanchor_peak_after_flow(pre_trade_equity, "before trading");
     if (risk::unvaluable_book_must_fail_closed(
             // [review round 11] Step 13 DECREMENTS the counter before its
             // own evaluation, so its boundary is one cycle earlier than a
@@ -5429,6 +5457,10 @@ asio::awaitable<void> Engine::on_new_block_coro(BlockHeight block_height)
         // no exception, and so a future edit to that gate cannot silently
         // leave the window breaker owning an unvaluable-book pause.
         window_loss_latched_ = false;
+        // [S27-LIFT 2026-11-29] This pause is the unvaluable-book check's:
+        // it lifts itself once the book is valued again.
+        unvaluable_latched_ = true;
+        unvaluable_lift_streak_ = 0;
         // [review] Step 13's branch is gated on !breaker_pause_active_, so
         // latching here silently SUPPRESSED the detailed log and the
         // operator alert -- the exact report the comment promised. Record
@@ -21961,6 +21993,7 @@ double Engine::compute_portfolio_equity_usd(BlockHeight current_block)
     std::vector<risk::AssetValuationInput> inputs;
     std::size_t held_count = 0;
     std::size_t live_count = 0;
+    std::size_t live_market_count = 0;   // [S27-LIFT review] priced off a market
     // [S32] Held but structurally unpriceable: counted separately so it can
     // never be mistaken for a live price when deciding all-unpriced below.
     std::size_t writtenoff_count = 0;
@@ -21968,6 +22001,10 @@ double Engine::compute_portfolio_equity_usd(BlockHeight current_block)
     // That is the carry mechanism doing its job, and it is the difference
     // between a gap the engine is bridging and an outage it cannot see past.
     bool any_fresh_carry_bridging = false;
+    // [S27-LIFT review] A held asset with a route but no price at all, and
+    // the USD value riding carries past their TTL.
+    bool   any_never_valued    = false;
+    double expired_carry_usd   = 0.0;
     for (const auto& rec : inventory_->get_all_records()) {
         if (rec.total_quantity <= 0) continue;
         ++held_count;
@@ -21982,6 +22019,12 @@ double Engine::compute_portfolio_equity_usd(BlockHeight current_block)
         const Mojo pseudo = asset_usd_pseudo_price(rec.asset_id);
         if (pseudo > 0) {
             ++live_count;
+            // [S27-LIFT review] A market price, not the asset's own declared
+            // par (asset_usd_pseudo_price falls back to it every heartbeat):
+            // a held stablecoin must not make an outage read as live.
+            if (!declared_usd_par(rec.asset_id)) {
+                ++live_market_count;
+            }
             in.live_usd_per_unit = static_cast<double>(pseudo)
                                  / static_cast<double>(kMojosPerXch);
             last_asset_usd_price_[rec.asset_id] = in.live_usd_per_unit;
@@ -22055,6 +22098,7 @@ double Engine::compute_portfolio_equity_usd(BlockHeight current_block)
                 }
             } else if (!have_carry) {
                 degraded = true;
+                any_never_valued = true;
                 // Warn, not debug: this is the signature of the 2026-08-25
                 // incident and it stayed invisible in the logs while the
                 // breakers sat inert.  Once per asset per process -- the
@@ -22075,6 +22119,7 @@ double Engine::compute_portfolio_equity_usd(BlockHeight current_block)
                 if (lb == last_asset_live_block_.end()
                     || risk::carry_expired(current_block, lb->second, ttl)) {
                     degraded = true;
+                    expired_carry_usd += in.units * in.last_usd_per_unit;
                     spdlog::debug("[Engine] [S20] carry for {} exceeds "
                                   "{} blocks without a live print -- "
                                   "equity degraded this cycle",
@@ -22123,6 +22168,12 @@ double Engine::compute_portfolio_equity_usd(BlockHeight current_block)
         // read as a crash".
         valuation_all_unpriced_ =
             (held_count > 0 && live_count == 0 && !any_fresh_carry_bridging);
+        // [S27-LIFT review] What the flow re-anchor and the unvaluable-book
+        // lift need beyond that: a LIVE price this cycle, not a carry inside
+        // its TTL, and no held asset that has never been valued.
+        valuation_any_live_          = (live_market_count > 0);
+        valuation_never_valued_held_ = any_never_valued;
+        valuation_expired_carry_usd_ = expired_carry_usd;
         // Needed by the fail-closed predicate to tell "no peak because the
         // book is empty" -- honest and harmless -- from "no peak while
         // holding", which is the unprotected state.
@@ -24802,7 +24853,7 @@ asio::awaitable<void> Engine::step_ingest_bridge_flows(
                      "drawdown peak {:.2f} discarded; the next equity "
                      "valuation re-anchors it (restart semantics)",
                      peak_equity_hwm_usd_);
-        peak_equity_hwm_usd_ = 0.0;
+        discard_peak_for_flow();
     }
 
     if (booked > 0 || inv_changed) {
@@ -25078,7 +25129,7 @@ asio::awaitable<void> Engine::step_ingest_secondary_bridge_flows(
                      "drawdown peak {:.2f} discarded; the next equity "
                      "valuation re-anchors it (restart semantics)",
                      peak_equity_hwm_usd_);
-        peak_equity_hwm_usd_ = 0.0;
+        discard_peak_for_flow();
     }
     // [review] ...and so does Step 13's rolling-loss window.  Unrealized
     // P&L marks the STATE balance, so moving a coin that has gained since
@@ -26095,7 +26146,7 @@ asio::awaitable<void> Engine::step_ingest_options_transfers(BlockHeight block_he
                              "{} options flow into equity -- drawdown peak {:.2f} discarded "
                              "once more (restart semantics)",
                              bridge.substr(0, 12), peak_equity_hwm_usd_);
-                peak_equity_hwm_usd_ = 0.0;
+                discard_peak_for_flow();
             }
         } else if (expired) {
             spdlog::warn("[Engine] Options ingest: the bridge scan did not take the last {} "
@@ -26354,7 +26405,7 @@ asio::awaitable<void> Engine::step_ingest_options_transfers(BlockHeight block_he
         spdlog::info("[Engine] Options ingest: external flow booked -- drawdown "
                      "peak {:.2f} discarded; the next equity valuation "
                      "re-anchors it (restart semantics)", peak_equity_hwm_usd_);
-        peak_equity_hwm_usd_ = 0.0;
+        discard_peak_for_flow();
     }
     for (const auto& asset_id : tally.rebase_assets) {
         pnl_window_rebase_assets_[asset_id] = block_height;
@@ -26586,6 +26637,8 @@ void Engine::step_check_ledger_invariant(BlockHeight block_height)
             // first: this pause ends in reconciliation, not in the loss window
             // going quiet.
             window_loss_latched_ = false;
+            // [S27-LIFT] Nor in the book being valued again.
+            unvaluable_latched_ = false;
             if (!breaker_pause_active_) {
                 // Latch on the false-to-true TRANSITION only.  Persistent
                 // conditions re-enter this block every heartbeat, and an
@@ -27010,7 +27063,7 @@ void Engine::step_update_pnl(BlockHeight block_height)
                                          "peak {:.2f} discarded (restart "
                                          "semantics)", aid.substr(0, 12),
                                          peak_equity_hwm_usd_);
-                            peak_equity_hwm_usd_ = 0.0;
+                            discard_peak_for_flow();
                         }
                         pnl_window_rebase_assets_[aid] = block_height;
                     }
@@ -27328,7 +27381,9 @@ void Engine::step_update_pnl(BlockHeight block_height)
                 // Only marks valuation would use: a graded mid, else the
                 // trusted fair value. A dislocated book price could otherwise
                 // plant a fictitious peak, and its correction read as a loss.
-                double mid = market_data_->mid_valuation_grade(pair.name)
+                // [QUIET-BOOK review] The strict grade: a quiet book an
+                // opted-in pair may value equity from is not a live mark.
+                double mid = market_data_->mid_live_grade(pair.name)
                     ? market_data_->get_mid_price(pair.name) : 0.0;
                 if (!(mid > 0.0)) {
                     if (const auto fv = market_data_->get_fair_value(pair.name)) {
@@ -27712,6 +27767,9 @@ void Engine::step_check_alerts(BlockHeight block_height)
     if (valuation_authoritative) {
         peak_equity_hwm_usd_ = std::max(peak_equity_hwm_usd_, equity_usd);
     }
+    // [S27-LIFT 2026-11-29] ...and after a booked flow, from this valuation
+    // even when it is not authoritative (reanchor_peak_after_flow).
+    reanchor_peak_after_flow(equity_usd, "in Step 13");
 
 
     bs.equity_usd      = equity_usd;
@@ -27770,6 +27828,12 @@ void Engine::step_check_alerts(BlockHeight block_height)
     // operator simply never hears that the engine stopped.
     if ((unvaluable_now && !breaker_pause_active_)
         || unvaluable_report_pending_) {
+        // [S27-LIFT review] Whether this branch SETS the latch, rather than
+        // reporting one the pre-trade check set: only then does it take
+        // ownership. A ledger escalation between the two (it runs before
+        // Step 13) revoked that ownership, and the report must not hand the
+        // ledger's pause back to the lift.
+        const bool s27_takes_latch = !breaker_pause_active_;
         unvaluable_report_pending_ = false;
         breaker_pause_active_ = true;
         // [S33 2026-09-05] Same escalation rule as the ledger and drawdown
@@ -27777,7 +27841,22 @@ void Engine::step_check_alerts(BlockHeight block_height)
         // by the loss window going quiet, so the rolling-window cooldown must
         // not own this latch.
         window_loss_latched_ = false;
+        // [S27-LIFT 2026-11-29] ...and this check does, when it set the
+        // latch (the pre-trade site took it already): the pause lifts itself
+        // once the book is valued again (see the end of this step).
+        if (s27_takes_latch) {
+            unvaluable_latched_ = true;
+            unvaluable_lift_streak_ = 0;
+        }
         state_->set_status(BotStatus::Paused);
+        // [review] Whether this pause lifts itself: not when another breaker
+        // (a ledger escalation since the pre-trade latch) holds it.
+        const std::string resume_note = unvaluable_latched_
+            ? fmt::format("It resumes by itself after {} valued heartbeats unless "
+                          "another breaker trips meanwhile; then it waits for the "
+                          "operator.", risk::kUnvaluableLiftStreak)
+            : std::string("Another breaker holds this pause as well: manual "
+                          "intervention required.");
         if (valuation_all_unpriced_) {
             spdlog::error("[Engine] Step 13: [S27] NO held asset has a "
                           "usable live valuation -- equity ${:.2f} is either "
@@ -27785,14 +27864,14 @@ void Engine::step_check_alerts(BlockHeight block_height)
                           "(S32), so the drawdown breaker is comparing an "
                           "unmoving equity against a frozen peak (${:.2f}) "
                           "and cannot detect a loss.  Engine PAUSED "
-                          "(fail-closed).  Manual intervention required.",
-                          equity_usd, peak_equity_hwm_usd_);
+                          "(fail-closed).  [S27-LIFT] {}",
+                          equity_usd, peak_equity_hwm_usd_, resume_note);
         } else {
             spdlog::error("[Engine] Step 13: [S27] valuation is INCOMPLETE and "
                           "no equity peak was ever established, so the drawdown "
                           "breaker cannot fire against a zero peak (equity "
-                          "${:.2f}).  Engine PAUSED (fail-closed).  Manual "
-                          "intervention required.", equity_usd);
+                          "${:.2f}).  Engine PAUSED (fail-closed).  "
+                          "[S27-LIFT] {}", equity_usd, resume_note);
         }
         if (alerts_) {
             alerts_->send_alert(
@@ -27889,6 +27968,9 @@ void Engine::step_check_alerts(BlockHeight block_height)
             // that reinstates the bug, because the window breaker latching
             // first makes breaker_pause_active_ already true here.
             window_loss_latched_ = false;
+            // [S27-LIFT 2026-11-29] The same for the unvaluable-book lift: a
+            // pause that saw a drawdown breach waits for the operator.
+            unvaluable_latched_ = false;
             if (first_trip) {
                 spdlog::error("[Engine] Step 13: MAX DRAWDOWN BREACHED -- "
                               "equity ${:.2f} is {:.2f}% below peak "
@@ -27986,6 +28068,8 @@ void Engine::step_check_alerts(BlockHeight block_height)
     // resume.  Evaluation is cheap; it now runs whenever the check is
     // enabled, and the transition-guarded latch below keeps a persisting
     // breach from re-alerting every block.
+    // [S27-LIFT] Whether the rolling window breached on this evaluation.
+    bool window_breached_now = false;
     if (config_.risk.max_window_loss_bps > 0.0) {
 
         // [WARP-MILLIETH review] A booked secondary bridge flow restarts the
@@ -28079,6 +28163,10 @@ void Engine::step_check_alerts(BlockHeight block_height)
                     && window_loss_usd > threshold_usd) {
 
                 window_loss_recover_streak_ = 0;
+                // [S27-LIFT 2026-11-29] A real loss while paused: the
+                // unvaluable-book lift must not resume over it.
+                window_breached_now = true;
+                unvaluable_latched_ = false;
                 const BlockHeight window_actual =
                     block_height - pnl_window_usd_.front().first;
 
@@ -28133,9 +28221,7 @@ void Engine::step_check_alerts(BlockHeight block_height)
                     gui_pause_active_, window_loss_usd, threshold_usd,
                     equity_healthy, window_loss_recover_streak_);
                 if (cooldown.clear_latch) {
-                    breaker_pause_active_ = false;
-                    window_loss_latched_  = false;
-                    breaker_skip_warned_  = false;
+                    clear_breaker_latch();
                     pnl_window_usd_.clear();
                     if (cooldown.set_running) {
                         state_->set_status(BotStatus::Running);
@@ -28146,7 +28232,10 @@ void Engine::step_check_alerts(BlockHeight block_height)
                                      ? " -- auto-resuming trading"
                                      : " (operator pause flag still set -- status stays Paused)");
                     if (alerts_) {
-                        alerts_->send_alert(AlertRule::CircuitBreaker,
+                        // [S27-LIFT review] Its own rule: a resume notice on
+                        // CircuitBreaker took that rule's 60 s slot and could
+                        // swallow the alert of a pause right after it.
+                        alerts_->send_alert(AlertRule::BreakerLifted,
                             cooldown.set_running
                                 ? std::string("Rolling-window loss normalized -- engine "
                                               "auto-resumed trading")
@@ -28159,7 +28248,89 @@ void Engine::step_check_alerts(BlockHeight block_height)
         }
     }
 
+    // [S27-LIFT 2026-11-29] An unvaluable-book pause lifts itself once the
+    // book is valued again: a peak, something priced, the drawdown under its
+    // threshold and the rolling window quiet, for kUnvaluableLiftStreak
+    // heartbeats -- and only while that check still owns the pause.
+    {
+        const double dd_now = (peak_equity_hwm_usd_ > 0.0)
+            ? risk::equity_drawdown_frac(peak_equity_hwm_usd_, equity_usd)
+            : 0.0;
+        const auto lift = risk::evaluate_unvaluable_lift(
+            breaker_pause_active_, unvaluable_latched_, gui_pause_active_,
+            unvaluable_now, valuation_any_live_, peak_equity_hwm_usd_, dd_now,
+            max_drawdown_frac_, window_breached_now, unvaluable_lift_streak_);
+        if (lift.clear_latch) {
+            clear_breaker_latch();
+            // [review] The rolling window is deliberately NOT restarted: an
+            // S27 pause is not a window pause, the window was fed all through
+            // it and was unbreached on every heartbeat of the lift's streak,
+            // and a loss that spans the pause must still count.
+            if (lift.set_running) {
+                state_->set_status(BotStatus::Running);
+            }
+            spdlog::info("[Engine] Step 13: [S27-LIFT] the book is valued again "
+                         "(equity ${:.2f}, peak ${:.2f}, drawdown {:.2f}%) for {} "
+                         "heartbeats -- unvaluable-book pause lifted{}",
+                         equity_usd, peak_equity_hwm_usd_, dd_now * 100.0,
+                         risk::kUnvaluableLiftStreak,
+                         lift.set_running
+                             ? " -- auto-resuming trading"
+                             : " (operator pause flag still set -- status stays Paused)");
+            if (alerts_) {
+                alerts_->send_alert(AlertRule::BreakerLifted,
+                    lift.set_running
+                        ? std::string("Book valued again -- unvaluable-book pause "
+                                      "lifted, engine auto-resumed trading")
+                        : std::string("Book valued again -- unvaluable-book pause "
+                                      "lifted, but the operator pause flag is still "
+                                      "set so the engine stays PAUSED"));
+            }
+        }
+    }
+
     spdlog::debug("[Engine] Step 13: alert check complete");
+}
+
+void Engine::discard_peak_for_flow()
+{
+    peak_equity_hwm_usd_ = 0.0;
+    flow_reanchor_pending_ = true;   // [S27-LIFT] re-seeded even from a carried valuation
+}
+
+void Engine::clear_breaker_latch()
+{
+    breaker_pause_active_   = false;
+    window_loss_latched_    = false;
+    unvaluable_latched_     = false;
+    unvaluable_lift_streak_ = 0;
+    breaker_skip_warned_    = false;
+}
+
+void Engine::reanchor_peak_after_flow(double equity_usd, const char* where)
+{
+    if (risk::flow_reanchor_may_seed(flow_reanchor_pending_, peak_equity_hwm_usd_,
+                                     equity_usd, valuation_any_live_,
+                                     valuation_never_valued_held_)) {
+        peak_equity_hwm_usd_ = equity_usd;
+        if (valuation_degraded_) {
+            // [review] Say how much of the new peak rests on old prices: a
+            // carried price is the asset's USD value at its last live print,
+            // so it drifts from today's by as much as its market has since.
+            spdlog::info("[Engine] [S27-LIFT] drawdown peak re-anchored at "
+                         "${:.2f} {} after a booked flow, from a valuation in "
+                         "which ${:.2f} rides prices carried past their TTL "
+                         "-- both breakers stay armed", equity_usd, where,
+                         valuation_expired_carry_usd_);
+        } else {
+            spdlog::info("[Engine] [S27-LIFT] drawdown peak re-anchored at "
+                         "${:.2f} {} after a booked flow -- both breakers stay "
+                         "armed", equity_usd, where);
+        }
+    }
+    if (peak_equity_hwm_usd_ > 0.0) {
+        flow_reanchor_pending_ = false;
+    }
 }
 
 // ===========================================================================
@@ -31154,7 +31325,10 @@ asio::awaitable<void> Engine::step_observe_asset_pegs(BlockHeight block_height)
                     third_party ? static_cast<double>(snap.best_ask) : 0.0,
                     static_cast<double>(kMojosPerXch),
                     xch_base,
-                    snap.mid_valuation_grade,
+                    // [QUIET-BOOK review] The strict grade: a quiet book an
+                    // opted-in pair values equity from is no live evidence
+                    // of a peg.
+                    snap.mid_live_grade,
                     snap.bid_side_anchor_ok,
                     snap.ask_side_anchor_ok,
                     usd_anchor,
@@ -31186,7 +31360,7 @@ asio::awaitable<void> Engine::step_observe_asset_pegs(BlockHeight block_height)
                                   pair.name,
                                   risk::xch_anchor_is_circular_for(
                                       usd_anchor, a->asset_id),
-                                  snap.mid_valuation_grade,
+                                  snap.mid_live_grade,
                                   snap.bid_side_anchor_ok,
                                   snap.ask_side_anchor_ok,
                                   risk::to_string(usd_anchor.kind),
@@ -31472,14 +31646,11 @@ void Engine::check_pause_flag()
                 const double peak = (peak_equity_hwm_usd_ > 0.0) ? peak_equity_hwm_usd_ : equity_usd;
                 const double dd = risk::equity_drawdown_frac(peak, equity_usd);
                 if (dd < max_drawdown_frac_) {
-                    breaker_pause_active_ = false;
-                    // [S33 2026-09-05] Keep the ownership flag false whenever
-                    // the latch itself is false, so a later breaker cannot
-                    // inherit a stale "the window owns this" true.
-                    window_loss_latched_  = false;
+                    // [S33 2026-09-05] The ownership flags go with the latch,
+                    // so a later breaker cannot inherit a stale owner.
+                    clear_breaker_latch();
                     breaker_lift_streak_  = 0;
                     window_loss_recover_streak_ = 0;
-                    breaker_skip_warned_  = false;
                     pnl_window_usd_.clear();
                     state_->set_status(BotStatus::Running);
                     spdlog::info("[Engine] Operator cleared pause flag -- resetting risk breaker latch and resuming trading (equity=${:.2f}, drawdown={:.1f}%)",
