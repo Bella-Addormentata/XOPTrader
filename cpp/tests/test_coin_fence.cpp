@@ -16,6 +16,7 @@
 #include <set>
 #include <sstream>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include <boost/asio/co_spawn.hpp>
@@ -273,17 +274,23 @@ TEST(CoinFenceWiring, ACancelKeepsItsFeeAndSendsTheFencedXchAmounts)
     // offer of CATs past excluded_coin_ids, but not past excluded_coin_amounts.
     const std::string src = read_chia_rpc_cpp();
     ASSERT_FALSE(src.empty());
-    for (const char* name : {"cancel_offer", "cancel_offers"}) {
+    const std::pair<const char*, const char*> cancels[] = {
+        {"cancel_offer", "cancel_offer_bodies("},
+        {"cancel_offers", "cancel_offers_bodies("},
+    };
+    for (const auto& [name, bodies] : cancels) {
         const std::string body = member(src, name);
         ASSERT_FALSE(body.empty()) << name;
         EXPECT_NE(body.find("fence_up()"), std::string::npos) << name;
-        EXPECT_NE(body.find("add_exclusions("), std::string::npos) << name;
-        EXPECT_NE(body.find("add_excluded_amounts("), std::string::npos) << name;
+        // Both lists in the first request, neither in the resend
+        // (CoinFenceCancelResend drives both).
+        EXPECT_NE(body.find(bodies), std::string::npos) << name;
         // No coin outside the fence to pay: sent again without the fee, as before.
-        EXPECT_NE(body.find("wallet_refused_for_fee_coin("), std::string::npos) << name;
+        EXPECT_NE(body.find("send_cancel_keeping_fee("), std::string::npos) << name;
         // The answer is read back for coins at the options address.
         EXPECT_NE(body.find("note_fenced_spend("), std::string::npos) << name;
         EXPECT_NE(body.find("kFeeUsedKey"), std::string::npos) << name;
+        EXPECT_NE(body.find("sent.fee"), std::string::npos) << name;
     }
     // The lists are read just now: the wallet broadcasts a cancel as it returns.
     const std::string lists = member(src, "fence_cancel_exclusions");
@@ -356,6 +363,184 @@ TEST(CoinFenceCancelFee, TheWalletsRefusalsForWantOfACoinAreKnown)
     EXPECT_FALSE(rpc::wallet_refused_for_fee_coin("Wallet is not connected to any synced peers."));
     EXPECT_FALSE(rpc::wallet_refused_for_fee_coin("RPC returned success=false"));
     EXPECT_FALSE(rpc::wallet_refused_for_fee_coin(""));
+}
+
+// -- [CANCEL-FEE] the fee-paying cancel and its one resend (behaviour) --------
+
+namespace {
+
+// chia 2.7.6 wallet/coin_selection.py, verbatim: the wallet's answers when
+// no coin it may use can pay the fee.
+constexpr const char* kNoCoinForTheFee =
+    "Can't select amount higher than our spendable balance.  Amount: 47008550, spendable: 0";
+constexpr const char* kNoCoinInABlock =
+    "Transaction for 47008550 is greater than max spendable balance in a block of 0. "
+    "There may be other transactions pending or our minimum coin amount is too high.";
+constexpr const char* kTooManyCoins = "Too many coins are required to make this transaction";
+
+constexpr std::uint64_t kFee = 47008550;
+
+enum class Answer { Ok, Refused, Transport };
+
+/// A scripted wallet: each request takes the next answer of `script`, and a
+/// request past its end fails the test (std::out_of_range).  `bodies` keeps
+/// every request in the order it was sent.
+struct ScriptedWallet {
+    explicit ScriptedWallet(std::vector<std::pair<Answer, std::string>> answers)
+        : script(std::move(answers))
+    {
+    }
+
+    std::vector<std::pair<Answer, std::string>> script;
+    std::vector<json>                           bodies;
+
+    boost::asio::awaitable<json> operator()(json body)
+    {
+        bodies.push_back(body);
+        const std::pair<Answer, std::string> step = script.at(bodies.size() - 1);
+        if (step.first == Answer::Refused) {
+            json refusal = {{"success", false}, {"error", step.second}};
+            throw rpc::ChiaRPCApplicationError(step.second, refusal);
+        }
+        if (step.first == Answer::Transport) {
+            throw rpc::ChiaRPCTransportError(step.second, 0, CURLE_OPERATION_TIMEDOUT);
+        }
+        json reply = {{"success", true}};
+        reply["request"] = bodies.size();
+        co_return reply;
+    }
+};
+
+/// send_cancel_keeping_fee run to its end; rethrows what it threw.
+rpc::CancelSent run_cancel(ScriptedWallet& wallet, const json& with_fee, const json& without_fee,
+                     std::uint64_t fee)
+{
+    boost::asio::io_context ioc;
+    auto done = boost::asio::co_spawn(
+        ioc, rpc::send_cancel_keeping_fee(wallet, with_fee, without_fee, fee),
+        boost::asio::use_future);
+    ioc.run();
+    return done.get();
+}
+
+json request_with_fee()
+{
+    json body = {{"trade_id", "0xab"}, {"fee", kFee}, {"secure", true}};
+    body["excluded_coin_amounts"] = json::array({1000});
+    return body;
+}
+
+json request_without_fee()
+{
+    return json{{"trade_id", "0xab"}, {"fee", 0}, {"secure", true}};
+}
+
+}  // namespace
+
+TEST(CoinFenceCancelResend, AnAcceptedCancelKeepsItsFeeAndIsSentOnce)
+{
+    ScriptedWallet wallet{{{Answer::Ok, ""}}};
+    const rpc::CancelSent sent = run_cancel(wallet, request_with_fee(), request_without_fee(), kFee);
+    ASSERT_EQ(wallet.bodies.size(), 1U);
+    EXPECT_EQ(wallet.bodies[0], request_with_fee());
+    EXPECT_EQ(sent.fee, kFee);
+    EXPECT_TRUE(sent.refusal.empty());
+    EXPECT_EQ(sent.reply.value("request", 0), 1);
+}
+
+TEST(CoinFenceCancelResend, ARefusalForWantOfACoinSendsItOnceMoreWithoutTheFee)
+{
+    for (const char* refusal : {kNoCoinForTheFee, kNoCoinInABlock, kTooManyCoins}) {
+        ScriptedWallet wallet{{{Answer::Refused, refusal}, {Answer::Ok, ""}}};
+        const rpc::CancelSent sent = run_cancel(wallet, request_with_fee(), request_without_fee(), kFee);
+        ASSERT_EQ(wallet.bodies.size(), 2U) << refusal;
+        EXPECT_EQ(wallet.bodies[0], request_with_fee()) << refusal;
+        EXPECT_EQ(wallet.bodies[1], request_without_fee()) << refusal;
+        // What it went with, which kFeeUsedKey reports and the fee books take.
+        EXPECT_EQ(sent.fee, 0U) << refusal;
+        EXPECT_EQ(sent.refusal, refusal);
+        EXPECT_EQ(sent.reply.value("request", 0), 2) << refusal;
+    }
+}
+
+TEST(CoinFenceCancelResend, AnyOtherRefusalIsThrownAndNothingIsSentAgain)
+{
+    ScriptedWallet wallet{
+        {{Answer::Refused, "Wallet needs to be fully synced before making transactions."}}};
+    EXPECT_THROW(run_cancel(wallet, request_with_fee(), request_without_fee(), kFee),
+                 rpc::ChiaRPCApplicationError);
+    EXPECT_EQ(wallet.bodies.size(), 1U);
+}
+
+TEST(CoinFenceCancelResend, ATransportFailureIsThrownAndNothingIsSentAgain)
+{
+    // It may have reached the wallet: a second request could cancel twice.
+    ScriptedWallet wallet{{{Answer::Transport, "Operation timed out"}}};
+    EXPECT_THROW(run_cancel(wallet, request_with_fee(), request_without_fee(), kFee),
+                 rpc::ChiaRPCTransportError);
+    EXPECT_EQ(wallet.bodies.size(), 1U);
+}
+
+TEST(CoinFenceCancelResend, ARefusedResendIsThrownAndNotSentAThirdTime)
+{
+    ScriptedWallet wallet{{{Answer::Refused, kNoCoinForTheFee}, {Answer::Refused, kNoCoinForTheFee}}};
+    EXPECT_THROW(run_cancel(wallet, request_with_fee(), request_without_fee(), kFee),
+                 rpc::ChiaRPCApplicationError);
+    EXPECT_EQ(wallet.bodies.size(), 2U);
+}
+
+TEST(CoinFenceCancelResend, WithoutAFeeNothingIsSentAgain)
+{
+    ScriptedWallet wallet{{{Answer::Refused, kNoCoinForTheFee}}};
+    EXPECT_THROW(run_cancel(wallet, request_without_fee(), request_without_fee(), 0),
+                 rpc::ChiaRPCApplicationError);
+    EXPECT_EQ(wallet.bodies.size(), 1U);
+}
+
+TEST(CoinFenceCancelResend, BothCancelsSendTheListsFirstAndNeitherAgain)
+{
+    rpc::CoinFence::CancelExclusions lists;
+    lists.coin_ids    = {std::string(64, 'a'), "0x" + std::string(64, 'b')};
+    lists.xch_amounts = {1000, 1000000000000};
+    const json ids     = json::array({"0x" + std::string(64, 'a'), "0x" + std::string(64, 'b')});
+    const json amounts = json::array({1000, 1000000000000});
+
+    // cancel_offer
+    {
+        const auto bodies = rpc::ChiaWalletRPC::cancel_offer_bodies("0xabc", kFee, true, lists);
+        EXPECT_EQ(bodies.with_fee["trade_id"], json("0xabc"));
+        EXPECT_EQ(bodies.with_fee["fee"], json(kFee));
+        EXPECT_EQ(bodies.with_fee["secure"], json(true));
+        EXPECT_EQ(bodies.with_fee["excluded_coin_ids"], ids);
+        EXPECT_EQ(bodies.with_fee["excluded_coin_amounts"], amounts);
+        EXPECT_EQ(bodies.without_fee, (json{{"trade_id", "0xabc"}, {"fee", 0}, {"secure", true}}));
+
+        ScriptedWallet wallet{{{Answer::Refused, kNoCoinForTheFee}, {Answer::Ok, ""}}};
+        const rpc::CancelSent sent = run_cancel(wallet, bodies.with_fee, bodies.without_fee, kFee);
+        ASSERT_EQ(wallet.bodies.size(), 2U);
+        EXPECT_EQ(wallet.bodies[0], bodies.with_fee);
+        EXPECT_EQ(wallet.bodies[1], bodies.without_fee);
+        EXPECT_EQ(sent.fee, 0U);
+    }
+    // cancel_offers
+    {
+        const auto bodies = rpc::ChiaWalletRPC::cancel_offers_bodies(kFee, true, lists);
+        json expected = rpc::make_cancel_offers_request(kFee, true);
+        expected["excluded_coin_ids"]     = ids;
+        expected["excluded_coin_amounts"] = amounts;
+        EXPECT_EQ(bodies.with_fee, expected);
+        EXPECT_EQ(bodies.without_fee, rpc::make_cancel_offers_request(0, true));
+        EXPECT_FALSE(bodies.without_fee.contains("excluded_coin_ids"));
+        EXPECT_FALSE(bodies.without_fee.contains("excluded_coin_amounts"));
+
+        ScriptedWallet wallet{{{Answer::Refused, kNoCoinForTheFee}, {Answer::Ok, ""}}};
+        const rpc::CancelSent sent = run_cancel(wallet, bodies.with_fee, bodies.without_fee, kFee);
+        ASSERT_EQ(wallet.bodies.size(), 2U);
+        EXPECT_EQ(wallet.bodies[0], bodies.with_fee);
+        EXPECT_EQ(wallet.bodies[1], bodies.without_fee);
+        EXPECT_EQ(wallet.bodies[1]["batch_fee"], json(0));
+        EXPECT_EQ(sent.fee, 0U);
+    }
 }
 
 TEST(CoinFenceCancelFee, TheAnswerIsReadBackForCoinsAtTheOptionsAddress)

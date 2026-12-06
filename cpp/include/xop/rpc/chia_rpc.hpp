@@ -185,6 +185,53 @@ public:
         : ChiaRPCApplicationError(msg, json{{"success", false}, {"error", msg}}) {}
 };
 
+/// [CANCEL-FEE 2026-12-05] What a fee-paying cancel sent: the wallet's
+/// answer, the fee it went with, and, when that fee is 0, the refusal that
+/// made it go without one.
+struct CancelSent {
+    json          reply;
+    std::uint64_t fee{0};
+    std::string   refusal;
+};
+
+/**
+ * @brief [CANCEL-FEE 2026-12-05] Sends `with_fee`; if the wallet refuses it
+ *        for want of a coin to pay `fee` (wallet_refused_for_fee_coin), sends
+ *        `without_fee` once.
+ *
+ * `post` takes a request body and returns the wallet's answer, throwing
+ * ChiaRPCApplicationError when the wallet refuses.  Any other refusal, a
+ * refusal of the resend, and every transport error reach the caller as
+ * they were thrown, and nothing is sent a third time.  A refusal comes
+ * before anything is signed or pushed (chia 2.7.6: the fee coin is the
+ * first thing such a cancel selects, and its action scope pushes only when
+ * it exits cleanly), so the resend cannot spend what the first one did.
+ * Shared by ChiaWalletRPC::cancel_offer and cancel_offers, and driven
+ * directly by test_coin_fence.cpp.
+ */
+template <class Post>
+asio::awaitable<CancelSent> send_cancel_keeping_fee(Post&         post,
+                                                    json          with_fee,
+                                                    json          without_fee,
+                                                    std::uint64_t fee)
+{
+    CancelSent sent;
+    sent.fee    = fee;
+    bool resend = false;
+    try {
+        sent.reply = co_await post(std::move(with_fee));
+    } catch (const ChiaRPCApplicationError& e) {
+        if (fee == 0U || !wallet_refused_for_fee_coin(e.what())) throw;
+        sent.refusal = e.what();
+        resend       = true;
+    }
+    if (resend) {
+        sent.fee   = 0;
+        sent.reply = co_await post(std::move(without_fee));
+    }
+    co_return sent;
+}
+
 // ---------------------------------------------------------------------------
 // Base class -- shared mTLS, HTTP POST, retry logic
 // ---------------------------------------------------------------------------
@@ -1107,6 +1154,26 @@ public:
     /// excluded_coin_amounts (numbers, existing entries kept, no duplicates).
     /// Public for tests.
     static void add_excluded_amounts(json& payload, const std::vector<std::uint64_t>& amounts);
+
+    /// [CANCEL-FEE] The two requests of a fee-paying cancel while the fence
+    /// is up: the first carries the fee and both of the fence's lists, the
+    /// resend (send_cancel_keeping_fee) carries a fee of 0 and neither list.
+    struct CancelBodies {
+        json with_fee;
+        json without_fee;
+    };
+
+    /// [CANCEL-FEE] cancel_offer's requests.  Public for tests.
+    [[nodiscard]] static CancelBodies cancel_offer_bodies(const std::string&                 trade_id,
+                                                          std::uint64_t                      fee,
+                                                          bool                               secure,
+                                                          const CoinFence::CancelExclusions& lists);
+
+    /// [CANCEL-FEE] cancel_offers' requests (make_cancel_offers_request).
+    /// Public for tests.
+    [[nodiscard]] static CancelBodies cancel_offers_bodies(std::uint64_t                      batch_fee,
+                                                           bool                               secure,
+                                                           const CoinFence::CancelExclusions& lists);
 
     /// [OPTIONS-FENCE] A get_wallet_balance answer with the sub-account's
     /// `amount` and `coins` taken off every figure (never below 0).  Public

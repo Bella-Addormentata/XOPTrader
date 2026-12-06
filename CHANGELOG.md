@@ -35,11 +35,17 @@ without a fee while the fence is up.
 
 What these cancels pay is set by `fees`, unchanged here: with
 `cost_aware_estimate` on, a cancel is priced by its size (a CAT cancel costs
-about four and a half times as much as a plain XCH send). These fees count
-toward `daily_budget_mojos`, which caps all fees over the last
-`fee_window_blocks` (about 8.7 hours at 1,662), not over a day. When it runs
-out, the engine posts no offers until fees age out, so check that it leaves
-room for one more fee on each of these cancels.
+about four and a half times as much as a plain XCH send).
+
+`daily_budget_mojos` caps the fees the engine counts over the last
+`fee_window_blocks` (about 8.7 hours at 1,662), not over a day, and when it
+runs out the engine posts no offers until fees age out. With
+`controller_enabled` and `cost_aware_estimate` both off, it already counted
+each of these cancels at the full fee, paid or not, so it fills no faster
+than before. With either on, it counts the fee each cancel went with, and
+these cancels add to it. A bulk cancel (Cancel All, or a stop that cancels)
+pays one fee for up to 50 offers, which the budget does not count, as it
+never has.
 
 ## [0.10.59] — 2026-11-30 — an options top-up no longer leaves the engine paused, DBX valued from a quiet book, config.yaml edits outside the app kept and taken up, no console windows from the GUI, and options listings no longer refused through a slow heartbeat
 

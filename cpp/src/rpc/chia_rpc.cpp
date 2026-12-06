@@ -1175,37 +1175,32 @@ ChiaWalletRPC::cancel_offer(const std::string& trade_id,
         lists = co_await fence_cancel_exclusions("cancel_offer");
         if (!lists) fee = 0;
     }
-    json payload = {
-        {"trade_id", trade_id},
-        {"fee",      fee},
-        {"secure",   secure}
+    if (!lists) {
+        const json payload = {
+            {"trade_id", trade_id},
+            {"fee",      fee},
+            {"secure",   secure}
+        };
+        json reply = co_await rpc_post("cancel_offer", payload);
+        if (reply.is_object()) reply[kFeeUsedKey] = fee;
+        co_return reply;
+    }
+    // A fee to pay with the fence up (`lists` is had only then).
+    CancelBodies bodies = cancel_offer_bodies(trade_id, fee, secure, *lists);
+    auto post = [this](json body) -> asio::awaitable<json> {
+        co_return co_await rpc_post("cancel_offer", body);
     };
-    if (lists) {
-        add_exclusions(payload, lists->coin_ids);
-        add_excluded_amounts(payload, lists->xch_amounts);
-    }
-    json reply;
-    bool resend_without_fee = false;
-    try {
-        reply = co_await rpc_post("cancel_offer", payload);
-    } catch (const ChiaRPCApplicationError& e) {
-        // Refused before anything was signed or sent: the fee coin is the
-        // first thing a cancel selects.
-        if (!lists || fee == 0U || !wallet_refused_for_fee_coin(e.what())) throw;
+    CancelSent sent = co_await send_cancel_keeping_fee(
+        post, std::move(bodies.with_fee), std::move(bodies.without_fee), fee);
+    if (!sent.refusal.empty()) {
         spdlog::info("[OPTIONS-FENCE] cancel of offer {}: no XCH coin outside the fence could pay "
-                     "its {} mojo fee ({}) -- sending it again without a fee",
-                     trade_id.substr(0, 12), fee, e.what());
-        resend_without_fee = true;
+                     "its {} mojo fee ({}) -- sent it again without a fee",
+                     trade_id.substr(0, 12), fee, sent.refusal);
+    } else {
+        note_fenced_spend(sent.reply, "cancel of offer " + trade_id.substr(0, 12));
     }
-    if (resend_without_fee) {
-        fee = 0;
-        payload = json{{"trade_id", trade_id}, {"fee", fee}, {"secure", secure}};
-        reply = co_await rpc_post("cancel_offer", payload);
-    } else if (lists && fee > 0) {
-        note_fenced_spend(reply, "cancel of offer " + trade_id.substr(0, 12));
-    }
-    if (reply.is_object()) reply[kFeeUsedKey] = fee;
-    co_return reply;
+    if (sent.reply.is_object()) sent.reply[kFeeUsedKey] = sent.fee;
+    co_return sent.reply;
 }
 
 asio::awaitable<json>
@@ -1231,31 +1226,28 @@ ChiaWalletRPC::cancel_offers(std::uint64_t batch_fee, bool secure)
         lists = co_await fence_cancel_exclusions("cancel_offers");
         if (!lists) batch_fee = 0;
     }
-    json payload = make_cancel_offers_request(batch_fee, secure);
-    if (lists) {
-        add_exclusions(payload, lists->coin_ids);
-        add_excluded_amounts(payload, lists->xch_amounts);
+    if (!lists) {
+        const json payload = make_cancel_offers_request(batch_fee, secure);
+        json reply = co_await rpc_post("cancel_offers", payload);
+        if (reply.is_object()) reply[kFeeUsedKey] = batch_fee;
+        co_return reply;
     }
-    json reply;
-    bool resend_without_fee = false;
-    try {
-        reply = co_await rpc_post("cancel_offers", payload);
-    } catch (const ChiaRPCApplicationError& e) {
-        if (!lists || batch_fee == 0U || !wallet_refused_for_fee_coin(e.what())) throw;
+    // A fee to pay with the fence up (`lists` is had only then).
+    CancelBodies bodies = cancel_offers_bodies(batch_fee, secure, *lists);
+    auto post = [this](json body) -> asio::awaitable<json> {
+        co_return co_await rpc_post("cancel_offers", body);
+    };
+    CancelSent sent = co_await send_cancel_keeping_fee(
+        post, std::move(bodies.with_fee), std::move(bodies.without_fee), batch_fee);
+    if (!sent.refusal.empty()) {
         spdlog::info("[OPTIONS-FENCE] bulk cancel: no XCH coin outside the fence could pay its "
-                     "{} mojo batch fee ({}) -- sending it again without a fee",
-                     batch_fee, e.what());
-        resend_without_fee = true;
+                     "{} mojo batch fee ({}) -- sent it again without a fee",
+                     batch_fee, sent.refusal);
+    } else {
+        note_fenced_spend(sent.reply, "bulk cancel");
     }
-    if (resend_without_fee) {
-        batch_fee = 0;
-        payload = make_cancel_offers_request(batch_fee, secure);
-        reply = co_await rpc_post("cancel_offers", payload);
-    } else if (lists && batch_fee > 0) {
-        note_fenced_spend(reply, "bulk cancel");
-    }
-    if (reply.is_object()) reply[kFeeUsedKey] = batch_fee;
-    co_return reply;
+    if (sent.reply.is_object()) sent.reply[kFeeUsedKey] = sent.fee;
+    co_return sent.reply;
 }
 
 asio::awaitable<json>
@@ -1752,6 +1744,33 @@ void ChiaWalletRPC::add_excluded_amounts(json& payload, const std::vector<std::u
         if (seen.insert(value).second) out.push_back(value);
     }
     payload["excluded_coin_amounts"] = std::move(out);
+}
+
+ChiaWalletRPC::CancelBodies
+ChiaWalletRPC::cancel_offer_bodies(const std::string&                 trade_id,
+                                   std::uint64_t                      fee,
+                                   bool                               secure,
+                                   const CoinFence::CancelExclusions& lists)
+{
+    CancelBodies bodies;
+    bodies.with_fee = json{{"trade_id", trade_id}, {"fee", fee}, {"secure", secure}};
+    add_exclusions(bodies.with_fee, lists.coin_ids);
+    add_excluded_amounts(bodies.with_fee, lists.xch_amounts);
+    bodies.without_fee = json{{"trade_id", trade_id}, {"fee", std::uint64_t{0}}, {"secure", secure}};
+    return bodies;
+}
+
+ChiaWalletRPC::CancelBodies
+ChiaWalletRPC::cancel_offers_bodies(std::uint64_t                      batch_fee,
+                                    bool                               secure,
+                                    const CoinFence::CancelExclusions& lists)
+{
+    CancelBodies bodies;
+    bodies.with_fee = make_cancel_offers_request(batch_fee, secure);
+    add_exclusions(bodies.with_fee, lists.coin_ids);
+    add_excluded_amounts(bodies.with_fee, lists.xch_amounts);
+    bodies.without_fee = make_cancel_offers_request(std::uint64_t{0}, secure);
+    return bodies;
 }
 
 // ---------------------------------------------------------------------------
