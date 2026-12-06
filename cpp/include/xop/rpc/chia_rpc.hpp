@@ -1083,9 +1083,13 @@ public:
      * A null or unconfigured fence changes nothing.
      *
      * [FEE-COIN] The wallet ignores those exclusions when it picks the XCH
-     * coin that pays a CAT spend's fee.  While the fence is up, a cancel
-     * of an offer that offers no XCH, a bulk cancel and a CAT coin split are
-     * therefore sent without a fee; the answer's kFeeUsedKey says what was.
+     * coin that pays a CAT spend's fee.  [CANCEL-FEE] A cancel that pays a
+     * fee therefore also carries the amounts of the fenced XCH coins
+     * (CoinFence::cancel_exclusions), which the wallet does honour there,
+     * and keeps its fee; it goes without one only when the fence's list
+     * cannot be had or the wallet finds no other coin to pay it.  A CAT
+     * coin split is still sent without a fee while the fence is up.  The
+     * answer's kFeeUsedKey says what was sent.
      */
     void set_coin_fence(std::shared_ptr<CoinFence> fence) { fence_ = std::move(fence); }
 
@@ -1099,6 +1103,11 @@ public:
     /// (0x-prefixed, existing entries kept, no duplicates).  Public for tests.
     static void add_exclusions(json& payload, const std::vector<std::string>& ids);
 
+    /// [CANCEL-FEE] `payload` with `amounts` merged into its top-level
+    /// excluded_coin_amounts (numbers, existing entries kept, no duplicates).
+    /// Public for tests.
+    static void add_excluded_amounts(json& payload, const std::vector<std::uint64_t>& amounts);
+
     /// [OPTIONS-FENCE] A get_wallet_balance answer with the sub-account's
     /// `amount` and `coins` taken off every figure (never below 0).  Public
     /// for tests.
@@ -1109,17 +1118,26 @@ private:
     /// fence; throws CoinFenceUnavailable when it is on but unknown.
     asio::awaitable<std::vector<std::string>> fence_exclusions(const char* what);
 
-    /// [FEE-COIN] Whether the fence is up.  Wallet-picked fees are dropped for
-    /// as long as it is, not only while it holds XCH: XCH can reach the
-    /// options address (a top-up confirming) between any check and the
-    /// wallet's own coin choice.
+    /// [FEE-COIN] Whether the fence is up.  A CAT coin split drops its
+    /// wallet-picked fee for as long as it is, not only while it holds XCH:
+    /// XCH can reach the options address (a top-up confirming) between any
+    /// check and the wallet's own coin choice.  [CANCEL-FEE] A cancel keeps
+    /// its fee and sends the amounts of a list read just before it: the same
+    /// window every call sent with excluded_coin_ids has, and its answer is
+    /// read back (note_fenced_spend).
     [[nodiscard]] bool fence_up() const { return fence_ && fence_->enabled(); }
 
-    /// [FEE-COIN] The fee a secure cancel of `trade_id` may carry: `fee`, or 0
-    /// while the fence is up and the offer offers no XCH (or cannot be read),
-    /// so the wallet never picks a fee coin at the options address.
-    asio::awaitable<std::uint64_t> fence_safe_cancel_fee(const std::string& trade_id,
-                                                         std::uint64_t      fee);
+    /// [CANCEL-FEE] The fence's lists for a secure cancel that pays a fee,
+    /// read just now: empty with no fence or one that is down; std::nullopt
+    /// when it is up and its coins cannot be had -- the cancel then goes
+    /// without its fee, which makes the wallet select no coin at all.
+    asio::awaitable<std::optional<CoinFence::CancelExclusions>>
+    fence_cancel_exclusions(const char* what);
+
+    /// [CANCEL-FEE] Logs an error when a cancel sent with the fence's lists
+    /// spent a coin at the options address anyway (its answer read back with
+    /// fenced_coins_in_transactions).  The spend is out already: this says so.
+    void note_fenced_spend(const json& reply, const std::string& what) const;
 
     std::shared_ptr<CoinFence> fence_;
 };

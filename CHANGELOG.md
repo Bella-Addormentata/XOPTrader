@@ -7,6 +7,40 @@ Versioning follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Cancels of offers of CATs pay their fee again while the options fence is up
+
+Since v0.10.56, while the options fence was up, the engine sent a cancel of
+an offer of CATs alone (a bid on an XCH pair, say) and every bulk cancel
+without a fee: the Chia wallet picks the XCH coin that pays such a cancel's
+fee past the coins it was told to leave alone, and could have paid it from
+the options address. Cancels without a fee confirm slowly. On 2026-12-05, 100
+of them took about 23 minutes each (median), against about 9 for cancels that
+paid. Until one confirms, its returned coin is pending change, and a fill
+pause that waits for a wallet read with no pending change (wUSDC.b's) kept
+XCH/wUSDC.b from posting offers for long stretches.
+
+Chia 2.7.6 drops the excluded coin ids where it picks that fee coin, but it
+keeps the excluded coin amounts. A cancel that pays a fee now also sends the
+amounts of the options address's XCH coins, read just before it, and keeps
+its fee, so the wallet pays it with another coin. It goes without a fee only:
+
+- when the wallet finds no other coin to pay. The cancel is sent again at
+  once without one, as before;
+- when the fence's coins cannot be read. A cancel of an offer of XCH, which
+  was refused then, now goes too, without its fee.
+
+The engine reads back each of these cancels and logs an error if it spent a
+coin at the options address all the same. A CAT coin split still goes
+without a fee while the fence is up.
+
+What these cancels pay is set by `fees`, unchanged here: with
+`cost_aware_estimate` on, a cancel is priced by its size (a CAT cancel costs
+about four and a half times as much as a plain XCH send). These fees count
+toward `daily_budget_mojos`, which caps all fees over the last
+`fee_window_blocks` (about 8.7 hours at 1,662), not over a day. When it runs
+out, the engine posts no offers until fees age out, so check that it leaves
+room for one more fee on each of these cancels.
+
 ## [0.10.59] — 2026-11-30 — an options top-up no longer leaves the engine paused, DBX valued from a quiet book, config.yaml edits outside the app kept and taken up, no console windows from the GUI, and options listings no longer refused through a slow heartbeat
 
 ### Settings: config.yaml edited outside the app is kept and taken up (#267)

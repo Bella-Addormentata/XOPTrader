@@ -18,13 +18,16 @@
 //     through.  Each call that makes the wallet select coins (offers, takes,
 //     cancels that pay a fee, sends, splits, select_coins) carries the list
 //     as excluded_coin_ids, the top-level coin-selection config chia 2.7.4
-//     reads on every tx endpoint (TXConfigLoader);
+//     reads on every tx endpoint (TXConfigLoader).  A cancel that pays a fee
+//     also carries the amounts of the fenced XCH coins as
+//     excluded_coin_amounts ([CANCEL-FEE], CoinFence::cancel_exclusions);
 //   * when -- refreshed at the point of use once the list is older than
 //     max_age, through the refresher the engine installs;
 //   * fail-closed -- a fence that is on but whose list cannot be had (never
 //     refreshed, refresh failed, stale) makes those calls throw
 //     CoinFenceUnavailable instead of spending: an unknown fence is never
-//     read as an empty one;
+//     read as an empty one.  A cancel goes without its fee instead, which
+//     selects no coin at all;
 //   * [AUTO-FENCE] with `engine_fence: auto` it is up only while the options
 //     book is in use: the GUI keeps data/options_fence.flag while the book
 //     is switched on, has a contract open or a transaction unsettled, and
@@ -183,23 +186,27 @@ inline std::uint32_t bech32_polymod(const std::vector<std::uint8_t>& values)
     return base;
 }
 
-/// [FEE-COIN] Whether a get_offer trade record offers XCH.  A secure cancel of
-/// one pays its fee from the offer's own XCH coin, and the wallet selects no
-/// other coin.  An offer of CATs alone has its XCH fee coin picked by the
-/// wallet, which ignores excluded_coin_ids there (chia 2.7.4, seen live on
-/// 2026-11-20: two such cancels paid their fee with the options address's
-/// XCH).  std::nullopt when the record does not say.
-[[nodiscard]] inline std::optional<bool> trade_record_offers_xch(const nlohmann::json& trade_record)
+/// [CANCEL-FEE] Whether a wallet refusal says no coin could be found to pay
+/// for a spend: the refusals of chia 2.7.6's coin selection
+/// (wallet/coin_selection.py select_coins) --
+///   "Can't select amount higher than our spendable balance. ..."
+///   "Transaction for N is greater than max spendable balance in a block of M. ..."
+///   "Transaction of N mojo would use more than 500 coins. ..."
+///   "Too many coins are required to make this transaction"
+/// -- and the "insufficient funds" of the engine's other classifiers.  A
+/// cancel sent past the fence's amounts is sent again without its fee on one
+/// of these (ChiaWalletRPC::cancel_offer), as it went before the amounts.
+[[nodiscard]] inline bool wallet_refused_for_fee_coin(std::string_view error)
 {
-    if (!trade_record.is_object()) return std::nullopt;
-    const auto summary = trade_record.find("summary");
-    if (summary == trade_record.end() || !summary->is_object()) return std::nullopt;
-    const auto offered = summary->find("offered");
-    if (offered == summary->end() || !offered->is_object()) return std::nullopt;
-    for (const auto& item : offered->items()) {
-        if (fence_normalise_hex(item.key()) == "xch") return true;
-    }
-    return false;
+    static constexpr std::array<std::string_view, 4> kNeedles{
+        "spendable balance", "insufficient funds", "would use more than",
+        "too many coins are required"};
+    std::string lower(error);
+    std::transform(lower.begin(), lower.end(), lower.begin(),
+                   [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    return std::any_of(kNeedles.begin(), kNeedles.end(), [&lower](std::string_view needle) {
+        return lower.find(needle) != std::string::npos;
+    });
 }
 
 /// The coins of a create_offer_for_ids answer's trade record that sit at a
@@ -226,6 +233,49 @@ inline std::uint32_t bech32_polymod(const std::vector<std::uint8_t>& values)
         what += "/";
         what += coin.contains("amount") ? coin["amount"].dump() : std::string{"?"};
         hits.push_back(std::move(what));
+    }
+    return hits;
+}
+
+/// [CANCEL-FEE] The coins a wallet transaction answer spends at a fenced
+/// puzzle hash, as "0x<parent>/<amount>" descriptions, each once: every
+/// coin of its "transactions" -- their removals and the coin spends of their
+/// spend bundles (chia 2.7.6 tx_endpoint).  Empty when none, and when the
+/// answer lists no coins.  The wallet has already broadcast the spend: this
+/// is a read-back that the fence's lists held, not a guard.
+[[nodiscard]] inline std::vector<std::string> fenced_coins_in_transactions(
+    const nlohmann::json& answer, const std::set<std::string>& fenced_puzzle_hashes)
+{
+    std::vector<std::string> hits;
+    std::set<std::string>    seen;
+    const auto look = [&](const nlohmann::json& coin) {
+        if (!coin.is_object()) return;
+        const auto ph = coin.find("puzzle_hash");
+        if (ph == coin.end() || !ph->is_string()) return;
+        if (fenced_puzzle_hashes.count(fence_normalise_hex(ph->get<std::string>())) == 0U) return;
+        const auto parent = coin.find("parent_coin_info");
+        std::string what = parent != coin.end() && parent->is_string() ? parent->get<std::string>()
+                                                                       : std::string{"?"};
+        what += "/";
+        what += coin.contains("amount") ? coin["amount"].dump() : std::string{"?"};
+        if (seen.insert(what).second) hits.push_back(std::move(what));
+    };
+    if (!answer.is_object()) return hits;
+    const auto txs = answer.find("transactions");
+    if (txs == answer.end() || !txs->is_array()) return hits;
+    for (const auto& tx : *txs) {
+        if (!tx.is_object()) continue;
+        const auto removals = tx.find("removals");
+        if (removals != tx.end() && removals->is_array()) {
+            for (const auto& coin : *removals) look(coin);
+        }
+        const auto bundle = tx.find("spend_bundle");
+        if (bundle == tx.end() || !bundle->is_object()) continue;
+        const auto spends = bundle->find("coin_spends");
+        if (spends == bundle->end() || !spends->is_array()) continue;
+        for (const auto& spend : *spends) {
+            if (spend.is_object() && spend.contains("coin")) look(spend["coin"]);
+        }
     }
     return hits;
 }
@@ -431,6 +481,44 @@ public:
         return ids;
     }
 
+    /// [CANCEL-FEE] What a secure cancel that pays a fee is sent with.
+    ///
+    /// Chia 2.7.6 (wallet/trade_manager.py cancel_pending_offers) builds the
+    /// spend of an offered CAT coin in an action scope whose excluded_coin_ids
+    /// it empties, and the XCH coin that pays the fee is chosen in there
+    /// (CATWallet.create_tandem_xch_tx): seen live on 2026-11-20, when such
+    /// cancels paid their fee with the options address's XCH.  The scope
+    /// keeps excluded_coin_amounts, which Wallet.select_coins filters on
+    /// (CoinSelectionConfig.filter_coins).  So the amounts of the fenced XCH
+    /// coins keep that choice off them, as the ids do everywhere else.
+    struct CancelExclusions {
+        std::vector<std::string>   coin_ids;     ///< excluded_coin_ids
+        std::vector<std::uint64_t> xch_amounts;  ///< excluded_coin_amounts: distinct, ascending
+    };
+
+    /// [CANCEL-FEE] Both lists, from one list of the fence.  Empty for a fence
+    /// that is off; std::nullopt for one that is on but unknown or stale.
+    /// The amounts are those of the coins at a puzzle hash held as "xch" or
+    /// held as no asset (it might be XCH): a CAT coin never pays an XCH fee.
+    /// An amount also rules out any coin of the trading funds that has it,
+    /// which only narrows the wallet's choice.
+    [[nodiscard]] std::optional<CancelExclusions> cancel_exclusions(
+        Clock::time_point now = Clock::now()) const
+    {
+        std::lock_guard lock(mtx_);
+        if (!on()) return CancelExclusions{};
+        if (!known(now)) return std::nullopt;
+        CancelExclusions lists;
+        std::set<std::uint64_t> amounts;
+        lists.coin_ids.reserve(coins_.size());
+        for (const auto& c : coins_) {
+            lists.coin_ids.push_back(c.id);
+            if (may_be_xch(fence_normalise_hex(c.puzzle_hash))) amounts.insert(c.amount);
+        }
+        lists.xch_amounts.assign(amounts.begin(), amounts.end());
+        return lists;
+    }
+
     [[nodiscard]] bool is_fenced_coin(std::string_view coin_id) const
     {
         const std::string id = fence_normalise_hex(coin_id);
@@ -631,6 +719,19 @@ private:
     [[nodiscard]] bool known(Clock::time_point now) const
     {
         return on() && !puzzle_hashes_.empty() && refreshed_at_ && now - *refreshed_at_ <= max_age_;
+    }
+
+    /// Caller holds mtx_.  Whether a coin at `ph` (normalised) may be XCH:
+    /// its puzzle hash is held as "xch", or as no asset at all.
+    [[nodiscard]] bool may_be_xch(const std::string& ph) const
+    {
+        bool held_as_cat = false;
+        for (const auto& [hash, asset] : asset_of_) {
+            if (hash != ph) continue;
+            if (asset == "xch") return true;
+            held_as_cat = true;
+        }
+        return !held_as_cat;
     }
 
     [[nodiscard]] static double unix_now()

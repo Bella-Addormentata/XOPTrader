@@ -5278,8 +5278,9 @@ asio::awaitable<json> OfferManager::cancel_offer_charged(
     // cancel locks nothing.  See xop::to_mojo_saturating (types.hpp).
     xch_cycle_ledger_.note_lock(0, to_mojo_saturating(fee));
     json reply = co_await wallet_->cancel_offer(trade_id, fee, secure);
-    // [FEE-COIN] The wallet client sends an offer of CATs alone without a fee
-    // while the options fence is up: book what it sent.
+    // [FEE-COIN] The wallet client can send a cancel without its fee while
+    // the options fence is up -- its coins not known, or no coin outside it
+    // to pay ([CANCEL-FEE]): book what it sent.
     if (reply.is_object() && reply.contains(rpc::ChiaWalletRPC::kFeeUsedKey)
         && reply[rpc::ChiaWalletRPC::kFeeUsedKey].is_number_unsigned()) {
         fee = reply[rpc::ChiaWalletRPC::kFeeUsedKey].get<std::uint64_t>();

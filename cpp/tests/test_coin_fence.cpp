@@ -102,6 +102,21 @@ TEST(CoinFenceExclusions, AddExclusionsWritesTheTopLevelCoinSelectionKey)
     EXPECT_EQ(offer["excluded_coin_ids"], json::array({"0xcc", "0xaa"}));
 }
 
+TEST(CoinFenceExclusions, AddExcludedAmountsWritesTheTopLevelAmountsKey)
+{
+    json payload = {{"trade_id", "0x01"}, {"fee", 5}, {"secure", true}};
+    rpc::ChiaWalletRPC::add_excluded_amounts(payload, {});
+    EXPECT_FALSE(payload.contains("excluded_coin_amounts")) << "nothing to exclude: payload unchanged";
+
+    rpc::ChiaWalletRPC::add_excluded_amounts(payload, {500, 250, 500});
+    EXPECT_EQ(payload["excluded_coin_amounts"], json::array({500, 250}));
+    // Entries already there stay, none twice, and every one is a number.
+    rpc::ChiaWalletRPC::add_excluded_amounts(payload, {250, 1000000000000ULL});
+    EXPECT_EQ(payload["excluded_coin_amounts"], json::array({500, 250, 1000000000000ULL}));
+    for (const auto& amount : payload["excluded_coin_amounts"]) EXPECT_TRUE(amount.is_number_unsigned());
+    EXPECT_FALSE(payload.contains("excluded_coin_ids"));
+}
+
 TEST(CoinFenceExclusions, FindsFencedCoinsAnOfferLocked)
 {
     const std::set<std::string> fenced{kPuzzle};
@@ -234,48 +249,147 @@ TEST(CoinFenceWiring, EveryCoinSelectingWalletCallAsksTheFence)
 {
     const std::string src = read_chia_rpc_cpp();
     ASSERT_FALSE(src.empty());
-    for (const char* name : {"create_offer", "take_offer", "cancel_offer", "cancel_offers",
-                             "send_transaction", "split_coins", "select_coins"}) {
+    for (const char* name : {"create_offer", "take_offer", "send_transaction", "split_coins",
+                             "select_coins"}) {
         const std::string body = member(src, name);
         ASSERT_FALSE(body.empty()) << name;
         EXPECT_NE(body.find("fence_exclusions("), std::string::npos)
             << "ChiaWalletRPC::" << name << " selects coins and must ask the fence";
     }
+    // [CANCEL-FEE] A cancel that pays a fee asks for both of the fence's lists.
+    for (const char* name : {"cancel_offer", "cancel_offers"}) {
+        const std::string body = member(src, name);
+        ASSERT_FALSE(body.empty()) << name;
+        EXPECT_NE(body.find("fence_cancel_exclusions("), std::string::npos)
+            << "ChiaWalletRPC::" << name << " selects a fee coin and must ask the fence";
+    }
     // And the offer is read back for fenced coins after it is made.
     EXPECT_NE(member(src, "create_offer").find("fenced_coins_in_trade_record("), std::string::npos);
 }
 
-TEST(CoinFenceWiring, NoWalletPickedFeeCoinWhileTheFenceHoldsXch)
+TEST(CoinFenceWiring, ACancelKeepsItsFeeAndSendsTheFencedXchAmounts)
 {
-    // [FEE-COIN] The wallet ignores excluded_coin_ids for a CAT spend's fee
-    // coin: these calls drop the fee instead, and say what they sent.
+    // [CANCEL-FEE] Chia 2.7.6 picks the XCH coin that pays the fee of an
+    // offer of CATs past excluded_coin_ids, but not past excluded_coin_amounts.
     const std::string src = read_chia_rpc_cpp();
     ASSERT_FALSE(src.empty());
-    const std::string cancel = member(src, "cancel_offer");
-    EXPECT_NE(cancel.find("fence_safe_cancel_fee("), std::string::npos);
-    EXPECT_LT(cancel.find("fence_safe_cancel_fee("), cancel.find("fence_exclusions("))
-        << "the fee is settled before the exclusions are asked for";
-    for (const char* name : {"cancel_offer", "cancel_offers", "split_coins"}) {
-        EXPECT_NE(member(src, name).find("kFeeUsedKey"), std::string::npos) << name;
+    for (const char* name : {"cancel_offer", "cancel_offers"}) {
+        const std::string body = member(src, name);
+        ASSERT_FALSE(body.empty()) << name;
+        EXPECT_NE(body.find("fence_up()"), std::string::npos) << name;
+        EXPECT_NE(body.find("add_exclusions("), std::string::npos) << name;
+        EXPECT_NE(body.find("add_excluded_amounts("), std::string::npos) << name;
+        // No coin outside the fence to pay: sent again without the fee, as before.
+        EXPECT_NE(body.find("wallet_refused_for_fee_coin("), std::string::npos) << name;
+        // The answer is read back for coins at the options address.
+        EXPECT_NE(body.find("note_fenced_spend("), std::string::npos) << name;
+        EXPECT_NE(body.find("kFeeUsedKey"), std::string::npos) << name;
     }
-    EXPECT_NE(member(src, "cancel_offers").find("fence_up()"), std::string::npos);
-    EXPECT_NE(member(src, "split_coins").find("fence_up()"), std::string::npos);
-    EXPECT_NE(member(src, "fence_safe_cancel_fee").find("fence_up()"), std::string::npos)
-        << "whenever the fence is up: holding XCH can change before the wallet chooses";
-    EXPECT_NE(member(src, "fence_safe_cancel_fee").find("trade_record_offers_xch("),
+    // The lists are read just now: the wallet broadcasts a cancel as it returns.
+    const std::string lists = member(src, "fence_cancel_exclusions");
+    ASSERT_FALSE(lists.empty());
+    EXPECT_NE(lists.find("refresh_now()"), std::string::npos);
+    EXPECT_NE(lists.find("cancel_exclusions()"), std::string::npos);
+    EXPECT_NE(member(src, "note_fenced_spend").find("fenced_coins_in_transactions("),
               std::string::npos);
+    // [FEE-COIN] A CAT coin split still drops its fee while the fence is up.
+    EXPECT_NE(member(src, "split_coins").find("fence_up()"), std::string::npos);
+    EXPECT_NE(member(src, "split_coins").find("kFeeUsedKey"), std::string::npos);
 }
 
-TEST(CoinFenceFeeCoin, AnOfferOfCatsAloneIsToldApartFromAnOfferOfXch)
+TEST(CoinFenceCancelFee, TheListsCarryTheXchAmountsOfOneList)
 {
-    const auto offered = [](json what) { return json{{"summary", {{"offered", what}}}}; };
-    EXPECT_EQ(rpc::trade_record_offers_xch(offered({{"xch", 500000000000}})), true);
-    EXPECT_EQ(rpc::trade_record_offers_xch(offered({{"XCH", 1}})), true);
-    EXPECT_EQ(rpc::trade_record_offers_xch(offered({{kUsdc, 8641}})), false);
-    EXPECT_EQ(rpc::trade_record_offers_xch(offered(json::object())), false);
-    EXPECT_FALSE(rpc::trade_record_offers_xch(json{{"trade_id", "0x01"}}).has_value());
-    EXPECT_FALSE(rpc::trade_record_offers_xch(json{{"summary", "x"}}).has_value());
-    EXPECT_FALSE(rpc::trade_record_offers_xch(json::array()).has_value());
+    const std::string usd_ph = ex::CoinManager::cat_puzzle_hash(kUsdc, kPuzzle).value();
+    rpc::CoinFence fence;
+    const auto off = fence.cancel_exclusions();
+    ASSERT_TRUE(off) << "off: known, and nothing to exclude";
+    EXPECT_TRUE(off->coin_ids.empty());
+    EXPECT_TRUE(off->xch_amounts.empty());
+
+    fence.configure({kPuzzle, usd_ph}, std::chrono::seconds(30));
+    fence.set_assets({{kPuzzle, "xch"}, {usd_ph, std::string{"0x"} + kUsdc}});
+    EXPECT_FALSE(fence.cancel_exclusions()) << "on but unknown: the cancel goes without its fee";
+
+    const auto t0 = Clock::now();
+    fence.update({{"aa", kPuzzle, 500},
+                  {"bb", std::string{"0x"} + kPuzzle, 250},
+                  {"cc", kPuzzle, 500},
+                  {"dd", usd_ph, 1000}},
+                 t0);
+    const auto lists = fence.cancel_exclusions(t0);
+    ASSERT_TRUE(lists);
+    EXPECT_EQ(lists->coin_ids, (std::vector<std::string>{"aa", "bb", "cc", "dd"}));
+    EXPECT_EQ(lists->xch_amounts, (std::vector<std::uint64_t>{250, 500}))
+        << "each XCH coin's amount once, ascending; a CAT coin never pays an XCH fee";
+    EXPECT_FALSE(fence.cancel_exclusions(t0 + std::chrono::seconds(31))) << "stale";
+}
+
+TEST(CoinFenceCancelFee, ACoinAtAPuzzleHashHeldAsNoAssetMayBeXch)
+{
+    const std::string byc_ph = ex::CoinManager::cat_puzzle_hash(kByc, kPuzzle).value();
+    rpc::CoinFence fence;
+    fence.configure({kPuzzle, byc_ph}, std::chrono::seconds(30));
+    fence.set_assets({{byc_ph, kByc}});  // the options address itself is held as nothing
+    const auto t0 = Clock::now();
+    fence.update({{"aa", kPuzzle, 7}, {"bb", byc_ph, 9}}, t0);
+    const auto lists = fence.cancel_exclusions(t0);
+    ASSERT_TRUE(lists);
+    EXPECT_EQ(lists->xch_amounts, (std::vector<std::uint64_t>{7}));
+}
+
+TEST(CoinFenceCancelFee, TheWalletsRefusalsForWantOfACoinAreKnown)
+{
+    // chia 2.7.6 wallet/coin_selection.py select_coins, verbatim.
+    EXPECT_TRUE(rpc::wallet_refused_for_fee_coin(
+        "Can't select amount higher than our spendable balance.  Amount: 15000000, spendable: 0"));
+    EXPECT_TRUE(rpc::wallet_refused_for_fee_coin(
+        "Transaction for 15000000 is greater than max spendable balance in a block of 0. "
+        "There may be other transactions pending or our minimum coin amount is too high."));
+    EXPECT_TRUE(rpc::wallet_refused_for_fee_coin(
+        "Transaction of 15000000 mojo would use more than 500 coins. Try sending a smaller amount"));
+    EXPECT_TRUE(rpc::wallet_refused_for_fee_coin(
+        "Too many coins are required to make this transaction"));
+    EXPECT_TRUE(rpc::wallet_refused_for_fee_coin("insufficient funds in wallet 1"));
+    // Anything else is never sent again without the fee.
+    EXPECT_FALSE(rpc::wallet_refused_for_fee_coin(
+        "Wallet needs to be fully synced before making transactions."));
+    EXPECT_FALSE(rpc::wallet_refused_for_fee_coin("Wallet is not connected to any synced peers."));
+    EXPECT_FALSE(rpc::wallet_refused_for_fee_coin("RPC returned success=false"));
+    EXPECT_FALSE(rpc::wallet_refused_for_fee_coin(""));
+}
+
+TEST(CoinFenceCancelFee, TheAnswerIsReadBackForCoinsAtTheOptionsAddress)
+{
+    const std::set<std::string> fenced{kPuzzle};
+    const auto coin = [](const std::string& parent, const std::string& ph, std::uint64_t amount) {
+        return json{{"parent_coin_info", parent}, {"puzzle_hash", ph}, {"amount", amount}};
+    };
+    const std::string mine    = "0x" + std::string(64, 'e');
+    const std::string options = std::string{"0x"} + kPuzzle;
+
+    // A cancel of an offer of CATs whose fee a coin of the trading funds paid
+    // (chia 2.7.6: the first transaction holds the whole spend bundle, the
+    // rest keep their removals).
+    json answer = {{"transactions", json::array()}};
+    json first  = {{"removals", json::array({coin("0x01", mine, 1000)})},
+                   {"spend_bundle",
+                    {{"coin_spends", json::array({json{{"coin", coin("0x01", mine, 1000)}},
+                                                  json{{"coin", coin("0x02", mine, 40000000)}}})}}}};
+    json second = {{"removals", json::array({coin("0x02", mine, 40000000)})},
+                   {"spend_bundle", nullptr}};
+    answer["transactions"].push_back(first);
+    answer["transactions"].push_back(second);
+    EXPECT_TRUE(rpc::fenced_coins_in_transactions(answer, fenced).empty());
+
+    // Its fee paid with the options address's XCH: found, once.
+    answer["transactions"][0]["spend_bundle"]["coin_spends"][1]["coin"] = coin("0x03", options, 25000000);
+    answer["transactions"][1]["removals"][0] = coin("0x03", options, 25000000);
+    EXPECT_EQ(rpc::fenced_coins_in_transactions(answer, fenced),
+              (std::vector<std::string>{"0x03/25000000"}));
+
+    // An answer that lists no coins says nothing.
+    EXPECT_TRUE(rpc::fenced_coins_in_transactions(json{{"success", true}}, fenced).empty());
+    EXPECT_TRUE(rpc::fenced_coins_in_transactions(json::array(), fenced).empty());
 }
 
 // -- [stage 2] balances leave the sub-account out ---------------------------------
