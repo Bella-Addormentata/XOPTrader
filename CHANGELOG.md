@@ -7,7 +7,9 @@ Versioning follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
-### Stale wallet records no longer stop XCH/wUSDC.b from posting
+## [0.10.60] — 2026-12-07 — stale wallet records no longer stop XCH/wUSDC.b from posting, and cancels of CAT offers pay their fee again while the options fence is up
+
+### Stale wallet records no longer stop XCH/wUSDC.b from posting (#271)
 
 wUSDC.b's balance is kept by the bridge scan, and the scan took it from the
 wallet only when the wallet showed no pending change. Chia keeps counting the
@@ -28,7 +30,7 @@ Step 8's stuck-transaction cleanup reaches the wUSDC.b wallet again too, and
 deletes records like these once none of its unconfirmed transactions is
 fresh.
 
-### Cancels of offers of CATs pay their fee again while the options fence is up
+### Cancels of offers of CATs pay their fee again while the options fence is up (#271)
 
 Since v0.10.56, while the options fence was up, the engine sent a cancel of
 an offer of CATs alone (a bid on an XCH pair, say) and every bulk cancel
