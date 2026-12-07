@@ -24759,71 +24759,80 @@ asio::awaitable<void> Engine::step_ingest_bridge_flows(
     const Mojo numeraire_pseudo =
         static_cast<Mojo>(usd_per_unit * 1e12 + 0.5);
     bool inv_changed = false;
-    if (snapshot_current) {
-        if (auto bit = cached_wallet_balances_.find(asset);
-            bit != cached_wallet_balances_.end()) {
-            const auto& bal = bit->second;
-            if (bal.as_of_block == block_height
-                && bal.pending_change == 0 && bal.confirmed >= 0
-                && bal.fields_validated) {
-                const Mojo tracked = inventory_->net_inventory(asset);
-                if (tracked != bal.confirmed) {
-                    inventory_->adjust_quantity(asset, bal.confirmed,
-                                                numeraire_pseudo);
-                    inv_changed = true;
-                    spdlog::info("[Engine] Bridge ingest: reconciled {} "
-                                 "inventory {} -> {} mojos to wallet "
-                                 "truth", asset.substr(0, 12), tracked,
+    // [BRIDGE-TRUTH 2026-12-07] From a read with pending change too, unless
+    // a flow is waiting on it (accounting::bridge_truth_usable says why).
+    // Every writer of a same-block entry asked the wallet's sync first
+    // (test_sizing_wiring), and this heartbeat's fetch above wrote one
+    // whenever the wallet was synced.
+    if (auto bit = cached_wallet_balances_.find(asset);
+        bit != cached_wallet_balances_.end()) {
+        const auto& bal = bit->second;
+        const bool same_block = bal.as_of_block == block_height;
+        const bool flow_on_wallet = same_block && bal.pending_change != 0
+            && !unbooked_candidate
+            && (!offer_mgr_
+                || wallet_holds_warp_send(offer_mgr_->resolve_wallet_id(asset),
+                                          block_height));
+        if (accounting::bridge_truth_usable(accounting::BridgeTruthRead{
+                same_block, bal.fields_validated, bal.confirmed,
+                bal.pending_change, unbooked_candidate, flow_on_wallet})) {
+            const Mojo tracked = inventory_->net_inventory(asset);
+            if (tracked != bal.confirmed) {
+                inventory_->adjust_quantity(asset, bal.confirmed,
+                                            numeraire_pseudo);
+                inv_changed = true;
+                spdlog::info("[Engine] Bridge ingest: reconciled {} "
+                             "inventory {} -> {} mojos to wallet "
+                             "truth", asset.substr(0, 12), tracked,
+                             bal.confirmed);
+            }
+            if (state_) {
+                const Mojo pos = state_->get_position(asset).balance;
+                if (bal.confirmed > pos) {
+                    // Unit-mojo basis (Mojo{1}), the State
+                    // convention for quote assets (round 8).
+                    state_->record_buy(asset, bal.confirmed - pos,
+                                       Mojo{1});
+                } else if (bal.confirmed < pos
+                           && !state_->record_sell(
+                                  asset, pos - bal.confirmed)) {
+                    spdlog::warn("[Engine] Bridge ingest: state "
+                                 "position for {} could not be "
+                                 "reduced {} -> {}",
+                                 asset.substr(0, 12), pos,
                                  bal.confirmed);
                 }
-                if (state_) {
-                    const Mojo pos = state_->get_position(asset).balance;
-                    if (bal.confirmed > pos) {
-                        // Unit-mojo basis (Mojo{1}), the State
-                        // convention for quote assets (round 8).
-                        state_->record_buy(asset, bal.confirmed - pos,
-                                           Mojo{1});
-                    } else if (bal.confirmed < pos
-                               && !state_->record_sell(
-                                      asset, pos - bal.confirmed)) {
-                        spdlog::warn("[Engine] Bridge ingest: state "
-                                     "position for {} could not be "
-                                     "reduced {} -> {}",
-                                     asset.substr(0, 12), pos,
-                                     bal.confirmed);
-                    }
-                    // [SEED-FAIL-CLOSED review round 13] While it is
-                    // operational the scan is this asset's only State writer
-                    // (Step 8 skips it), so it also ends a fill's pause on it:
-                    // once State holds the wallet's balance, never on a
-                    // snapshot it could not use.
-                    if (state_->get_position(asset).balance == bal.confirmed) {
-                        fill_moved_assets_.erase(asset);
-                    }
-                    // [SEED-FAIL-CLOSED review round 1] The scan is this
-                    // asset's only State writer, so it is also what verifies
-                    // a startup fallback for it -- once State holds the
-                    // wallet's balance.  Step 8 does not quote its pairs
-                    // until then.
-                    // [review round 6] ...and only from a wallet Step 8 saw
-                    // synced in THIS heartbeat.  The scan runs every heartbeat,
-                    // Step 8 stopped at its sync gate or not, and its own fetch
-                    // needs only a synced reading ([TARGET-GAP 2026-10-26];
-                    // during a pause an on-demand one), not Step 8's: a
-                    // mid-sync balance must not verify the asset.
-                    // [review round 7] Its pairs' offers from before this
-                    // verification are then drained by Step 8, as the
-                    // verification pass's are.
-                    if (step8_sync_gate_passed_
-                        && state_->get_position(asset).balance == bal.confirmed
-                        && state_unverified_assets_.erase(asset) > 0) {
-                        state_verified_undrained_.emplace(asset, block_height);
-                        spdlog::warn("[Engine] Bridge ingest: State position "
-                                     "of {} verified against the wallet at "
-                                     "block {}: {} -> {} mojos (startup could "
-                                     "not read it)", asset.substr(0, 12),
-                                     block_height, pos, bal.confirmed);
-                    }
+                // [SEED-FAIL-CLOSED review round 13] While it is
+                // operational the scan is this asset's only State writer
+                // (Step 8 skips it), so it also ends a fill's pause on it:
+                // once State holds the wallet's balance, never on a
+                // snapshot it could not use.
+                if (state_->get_position(asset).balance == bal.confirmed) {
+                    fill_moved_assets_.erase(asset);
+                }
+                // [SEED-FAIL-CLOSED review round 1] The scan is this
+                // asset's only State writer, so it is also what verifies
+                // a startup fallback for it -- once State holds the
+                // wallet's balance.  Step 8 does not quote its pairs
+                // until then.
+                // [review round 6] ...and only from a wallet Step 8 saw
+                // synced in THIS heartbeat.  The scan runs every heartbeat,
+                // Step 8 stopped at its sync gate or not, and its own fetch
+                // needs only a synced reading ([TARGET-GAP 2026-10-26];
+                // during a pause an on-demand one), not Step 8's: a
+                // mid-sync balance must not verify the asset.
+                // [review round 7] Its pairs' offers from before this
+                // verification are then drained by Step 8, as the
+                // verification pass's are.
+                if (step8_sync_gate_passed_
+                    && state_->get_position(asset).balance == bal.confirmed
+                    && state_unverified_assets_.erase(asset) > 0) {
+                    state_verified_undrained_.emplace(asset, block_height);
+                    spdlog::warn("[Engine] Bridge ingest: State position "
+                                 "of {} verified against the wallet at "
+                                 "block {}: {} -> {} mojos (startup could "
+                                 "not read it)", asset.substr(0, 12),
+                                 block_height, pos, bal.confirmed);
                 }
             }
         }

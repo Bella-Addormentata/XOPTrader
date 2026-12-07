@@ -7,6 +7,27 @@ Versioning follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Stale wallet records no longer stop XCH/wUSDC.b from posting
+
+wUSDC.b's balance is kept by the bridge scan, and the scan took it from the
+wallet only when the wallet showed no pending change. Chia keeps counting the
+change of a transaction it never got to a node, even after that
+transaction's coins are spent by another, so a few such records can hold the
+pending change above zero for good. From 2026-12-06, twelve of them held the
+wUSDC.b wallet at 34.41 wUSDC.b of pending change. After the engine restarted
+that afternoon, wUSDC.b was never verified, and XCH/wUSDC.b posted no offers
+for about a day. The same rule also kept the pause after each wUSDC.b fill
+going until the wallet showed none.
+
+The scan now takes the confirmed balance even when the wallet shows pending
+change. That balance counts an unconfirmed transaction neither way, and Step
+8 already takes XCH's balance like this. It still waits for no pending change
+while a bridge job is waiting to be booked or a bridge send is in flight on
+the wallet, the case the rule was made for. With XCH/wUSDC.b quoted again,
+Step 8's stuck-transaction cleanup reaches the wUSDC.b wallet again too, and
+deletes records like these once none of its unconfirmed transactions is
+fresh.
+
 ### Cancels of offers of CATs pay their fee again while the options fence is up
 
 Since v0.10.56, while the options fence was up, the engine sent a cancel of
