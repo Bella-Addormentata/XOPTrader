@@ -185,6 +185,53 @@ public:
         : ChiaRPCApplicationError(msg, json{{"success", false}, {"error", msg}}) {}
 };
 
+/// [CANCEL-FEE 2026-12-05] What a fee-paying cancel sent: the wallet's
+/// answer, the fee it went with, and, when that fee is 0, the refusal that
+/// made it go without one.
+struct CancelSent {
+    json          reply;
+    std::uint64_t fee{0};
+    std::string   refusal;
+};
+
+/**
+ * @brief [CANCEL-FEE 2026-12-05] Sends `with_fee`; if the wallet refuses it
+ *        for want of a coin to pay `fee` (wallet_refused_for_fee_coin), sends
+ *        `without_fee` once.
+ *
+ * `post` takes a request body and returns the wallet's answer, throwing
+ * ChiaRPCApplicationError when the wallet refuses.  Any other refusal, a
+ * refusal of the resend, and every transport error reach the caller as
+ * they were thrown, and nothing is sent a third time.  A refusal comes
+ * before anything is signed or pushed (chia 2.7.6: the fee coin is the
+ * first thing such a cancel selects, and its action scope pushes only when
+ * it exits cleanly), so the resend cannot spend what the first one did.
+ * Shared by ChiaWalletRPC::cancel_offer and cancel_offers, and driven
+ * directly by test_coin_fence.cpp.
+ */
+template <class Post>
+asio::awaitable<CancelSent> send_cancel_keeping_fee(Post&         post,
+                                                    json          with_fee,
+                                                    json          without_fee,
+                                                    std::uint64_t fee)
+{
+    CancelSent sent;
+    sent.fee    = fee;
+    bool resend = false;
+    try {
+        sent.reply = co_await post(std::move(with_fee));
+    } catch (const ChiaRPCApplicationError& e) {
+        if (fee == 0U || !wallet_refused_for_fee_coin(e.what())) throw;
+        sent.refusal = e.what();
+        resend       = true;
+    }
+    if (resend) {
+        sent.fee   = 0;
+        sent.reply = co_await post(std::move(without_fee));
+    }
+    co_return sent;
+}
+
 // ---------------------------------------------------------------------------
 // Base class -- shared mTLS, HTTP POST, retry logic
 // ---------------------------------------------------------------------------
@@ -1083,9 +1130,13 @@ public:
      * A null or unconfigured fence changes nothing.
      *
      * [FEE-COIN] The wallet ignores those exclusions when it picks the XCH
-     * coin that pays a CAT spend's fee.  While the fence is up, a cancel
-     * of an offer that offers no XCH, a bulk cancel and a CAT coin split are
-     * therefore sent without a fee; the answer's kFeeUsedKey says what was.
+     * coin that pays a CAT spend's fee.  [CANCEL-FEE] A cancel that pays a
+     * fee therefore also carries the amounts of the fenced XCH coins
+     * (CoinFence::cancel_exclusions), which the wallet does honour there,
+     * and keeps its fee; it goes without one only when the fence's list
+     * cannot be had or the wallet finds no other coin to pay it.  A CAT
+     * coin split is still sent without a fee while the fence is up.  The
+     * answer's kFeeUsedKey says what was sent.
      */
     void set_coin_fence(std::shared_ptr<CoinFence> fence) { fence_ = std::move(fence); }
 
@@ -1099,6 +1150,31 @@ public:
     /// (0x-prefixed, existing entries kept, no duplicates).  Public for tests.
     static void add_exclusions(json& payload, const std::vector<std::string>& ids);
 
+    /// [CANCEL-FEE] `payload` with `amounts` merged into its top-level
+    /// excluded_coin_amounts (numbers, existing entries kept, no duplicates).
+    /// Public for tests.
+    static void add_excluded_amounts(json& payload, const std::vector<std::uint64_t>& amounts);
+
+    /// [CANCEL-FEE] The two requests of a fee-paying cancel while the fence
+    /// is up: the first carries the fee and both of the fence's lists, the
+    /// resend (send_cancel_keeping_fee) carries a fee of 0 and neither list.
+    struct CancelBodies {
+        json with_fee;
+        json without_fee;
+    };
+
+    /// [CANCEL-FEE] cancel_offer's requests.  Public for tests.
+    [[nodiscard]] static CancelBodies cancel_offer_bodies(const std::string&                 trade_id,
+                                                          std::uint64_t                      fee,
+                                                          bool                               secure,
+                                                          const CoinFence::CancelExclusions& lists);
+
+    /// [CANCEL-FEE] cancel_offers' requests (make_cancel_offers_request).
+    /// Public for tests.
+    [[nodiscard]] static CancelBodies cancel_offers_bodies(std::uint64_t                      batch_fee,
+                                                           bool                               secure,
+                                                           const CoinFence::CancelExclusions& lists);
+
     /// [OPTIONS-FENCE] A get_wallet_balance answer with the sub-account's
     /// `amount` and `coins` taken off every figure (never below 0).  Public
     /// for tests.
@@ -1109,17 +1185,26 @@ private:
     /// fence; throws CoinFenceUnavailable when it is on but unknown.
     asio::awaitable<std::vector<std::string>> fence_exclusions(const char* what);
 
-    /// [FEE-COIN] Whether the fence is up.  Wallet-picked fees are dropped for
-    /// as long as it is, not only while it holds XCH: XCH can reach the
-    /// options address (a top-up confirming) between any check and the
-    /// wallet's own coin choice.
+    /// [FEE-COIN] Whether the fence is up.  A CAT coin split drops its
+    /// wallet-picked fee for as long as it is, not only while it holds XCH:
+    /// XCH can reach the options address (a top-up confirming) between any
+    /// check and the wallet's own coin choice.  [CANCEL-FEE] A cancel keeps
+    /// its fee and sends the amounts of a list read just before it: the same
+    /// window every call sent with excluded_coin_ids has, and its answer is
+    /// read back (note_fenced_spend).
     [[nodiscard]] bool fence_up() const { return fence_ && fence_->enabled(); }
 
-    /// [FEE-COIN] The fee a secure cancel of `trade_id` may carry: `fee`, or 0
-    /// while the fence is up and the offer offers no XCH (or cannot be read),
-    /// so the wallet never picks a fee coin at the options address.
-    asio::awaitable<std::uint64_t> fence_safe_cancel_fee(const std::string& trade_id,
-                                                         std::uint64_t      fee);
+    /// [CANCEL-FEE] The fence's lists for a secure cancel that pays a fee,
+    /// read just now: empty with no fence or one that is down; std::nullopt
+    /// when it is up and its coins cannot be had -- the cancel then goes
+    /// without its fee, which makes the wallet select no coin at all.
+    asio::awaitable<std::optional<CoinFence::CancelExclusions>>
+    fence_cancel_exclusions(const char* what);
+
+    /// [CANCEL-FEE] Logs an error when a cancel sent with the fence's lists
+    /// spent a coin at the options address anyway (its answer read back with
+    /// fenced_coins_in_transactions).  The spend is out already: this says so.
+    void note_fenced_spend(const json& reply, const std::string& what) const;
 
     std::shared_ptr<CoinFence> fence_;
 };

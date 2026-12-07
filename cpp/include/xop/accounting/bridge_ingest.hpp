@@ -551,6 +551,44 @@ enum class WindowRebaseVerdict { Wait, CaughtUp, Expired };
     return WindowRebaseVerdict::Wait;
 }
 
+/// One wallet balance read of the bridge asset, as the bridge scan holds it
+/// at its tail ([BRIDGE-TRUTH 2026-12-07]).
+struct BridgeTruthRead {
+    bool same_block{false};        ///< read in this heartbeat
+    bool fields_validated{false};  ///< confirmed and pending_change present
+    Mojo confirmed{0};
+    Mojo pending_change{0};
+    bool unbooked_flow{false};     ///< a warp job this scan has not booked yet
+    bool warp_send_in_flight{false};  ///< a warp job's Chia send on this wallet
+};
+
+/// Whether the bridge scan may set its asset's tracked quantity and State
+/// position to the CONFIRMED balance of this read -- which also verifies a
+/// startup fallback and ends a fill's posting pause.
+///
+/// [BRIDGE-TRUTH 2026-12-07] Pending change alone no longer stops it.  The
+/// scan used to need pending_change == 0 for this, and Chia keeps counting
+/// the change of a transaction it never got to a node, even once that
+/// transaction's coins are spent by another: on 2026-12-06 twelve such dead
+/// records held the wUSDC.b wallet at 34,410 mojos of pending change for
+/// a day, so wUSDC.b stayed unverified after a restart and XCH/wUSDC.b
+/// posted nothing (Step 8 would have pruned the records, but only for a
+/// pair that gets that far).  The confirmed balance does not count an
+/// unconfirmed spend's inputs as gone or its outputs as arrived, so it is
+/// the chain's balance either way -- Step 8 reconciles XCH from it with
+/// coins in flight.
+///
+/// The zero-pending rule stays where it was made for: a flow.  While a job
+/// waits to be booked, or a warp send is in flight on the wallet, the
+/// balance may not yet hold the flow, and booking or reconciling against it
+/// would hand the flow back as divergence (rounds 17 and 31).
+[[nodiscard]] inline bool bridge_truth_usable(const BridgeTruthRead& r) noexcept
+{
+    if (!r.same_block || !r.fields_validated || r.confirmed < 0) return false;
+    if (r.pending_change == 0) return true;
+    return !r.unbooked_flow && !r.warp_send_in_flight;
+}
+
 }  // namespace xop::accounting
 
 #endif  // XOP_ACCOUNTING_BRIDGE_INGEST_HPP

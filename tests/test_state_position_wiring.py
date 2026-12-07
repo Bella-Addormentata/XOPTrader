@@ -733,3 +733,27 @@ def test_step7_keeps_unverified_positions_out_of_its_drift_totals() -> None:
                          r"PreTradeCheck::positions_in_totals\(\*state_, state_unverified_assets_\);", body)
     assert fallback, "Step 7's State fallback leaves the unverified out of its total"
     assert "state_->get_all_positions()" not in body
+
+
+def test_the_bridge_scan_reads_wallet_truth_through_one_decision() -> None:
+    """[BRIDGE-TRUTH 2026-12-07] Dead wallet records held wUSDC.b's pending
+    change at 34,410 mojos for a day, so the scan, which reconciled only from a
+    read with none, never verified wUSDC.b after a restart and XCH/wUSDC.b
+    posted nothing.  Its tail now asks accounting::bridge_truth_usable (gtest:
+    BridgeTruthTest), which keeps the zero-pending rule only while a flow waits
+    on the wallet, and the flag that the zero-pending booking path sets no
+    longer gates it."""
+    text = _strip_line_comments(_read(ENGINE))
+    bridge = _function_body(text, BRIDGE_SCAN)
+    decide = bridge.index("accounting::bridge_truth_usable(accounting::BridgeTruthRead{")
+    assert bridge.count("bridge_truth_usable(") == 1
+    assert "if (snapshot_current) {" not in bridge
+    args = bridge[decide:bridge.index("})) {", decide)]
+    assert "unbooked_candidate" in args and "flow_on_wallet" in args
+    flow = bridge[bridge.index("const bool flow_on_wallet"):decide]
+    assert "wallet_holds_warp_send(" in flow and "!offer_mgr_" in flow
+    # Everything the tail writes still comes after the decision.
+    for write in ("inventory_->adjust_quantity(asset, bal.confirmed",
+                  "fill_moved_assets_.erase(asset);",
+                  "state_unverified_assets_.erase(asset)"):
+        assert decide < bridge.index(write), write

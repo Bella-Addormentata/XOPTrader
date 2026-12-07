@@ -519,4 +519,54 @@ TEST(SecondaryInventoryPlanTest, AMalformedFloorWithAWriteOnRecordReadsTheWallet
               SecondaryInventoryAction::WalletTruth);
 }
 
+// [BRIDGE-TRUTH 2026-12-07] The scan's wallet-truth read.  The production
+// numbers: twelve dead records held wallet 2 at 34,410 mojos of pending
+// change on 2026-12-06/07 while it confirmed 116,635.
+BridgeTruthRead dead_records_read() {
+    BridgeTruthRead r;
+    r.same_block = true;
+    r.fields_validated = true;
+    r.confirmed = 116'635;
+    r.pending_change = 34'410;
+    return r;
+}
+
+TEST(BridgeTruthTest, PendingChangeAloneNoLongerHoldsItBack) {
+    EXPECT_TRUE(bridge_truth_usable(dead_records_read()));
+}
+
+TEST(BridgeTruthTest, ASettledReadIsUsedEvenWithAFlowWaiting) {
+    BridgeTruthRead r = dead_records_read();
+    r.pending_change = 0;
+    r.unbooked_flow = true;
+    r.warp_send_in_flight = true;
+    EXPECT_TRUE(bridge_truth_usable(r));
+}
+
+TEST(BridgeTruthTest, AFlowWaitingKeepsTheZeroPendingRule) {
+    BridgeTruthRead job = dead_records_read();
+    job.unbooked_flow = true;
+    EXPECT_FALSE(bridge_truth_usable(job)) << "a job the scan has not booked";
+    BridgeTruthRead send = dead_records_read();
+    send.warp_send_in_flight = true;
+    EXPECT_FALSE(bridge_truth_usable(send)) << "a warp send in flight on the wallet";
+}
+
+TEST(BridgeTruthTest, OnlyAValidatedReadOfThisHeartbeat) {
+    BridgeTruthRead old = dead_records_read();
+    old.same_block = false;
+    EXPECT_FALSE(bridge_truth_usable(old));
+    BridgeTruthRead partial = dead_records_read();
+    partial.fields_validated = false;
+    EXPECT_FALSE(bridge_truth_usable(partial));
+    BridgeTruthRead negative = dead_records_read();
+    negative.confirmed = -1;
+    EXPECT_FALSE(bridge_truth_usable(negative));
+    negative.pending_change = 0;
+    EXPECT_FALSE(bridge_truth_usable(negative));
+    BridgeTruthRead settled_old = old;
+    settled_old.pending_change = 0;
+    EXPECT_FALSE(bridge_truth_usable(settled_old));
+}
+
 }  // namespace

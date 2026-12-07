@@ -1161,24 +1161,46 @@ ChiaWalletRPC::cancel_offer(const std::string& trade_id,
                              std::uint64_t      fee,
                              bool               secure)
 {
-    // [FEE-COIN] The fee of an offer of CATs alone is paid with a coin the
-    // wallet picks itself, past the exclusions below: none while the fence
-    // holds XCH.
-    if (secure && fee > 0) {
-        fee = co_await fence_safe_cancel_fee(trade_id, fee);
-    }
-    json payload = {
-        {"trade_id", trade_id},
-        {"fee",      fee},
-        {"secure",   secure}
-    };
     // [OPTIONS-FENCE] Only a fee makes the wallet select a coin.
-    if (secure && fee > 0) {
-        add_exclusions(payload, co_await fence_exclusions("cancel_offer"));
+    // [CANCEL-FEE 2026-12-05] With the fence up the cancel carries the
+    // fence's coins and the amounts of its XCH coins
+    // (CoinFence::cancel_exclusions): chia 2.7.6 picks the XCH coin that pays
+    // the fee of an offer of CATs past the ids, but not past the amounts.
+    // From v0.10.56 such a cancel had gone without a fee, and took about 23
+    // minutes to confirm against 9 for one that paid (2026-12-05, 100
+    // cancels).  It still goes without one when the fence's coins cannot be
+    // had, or when the wallet finds no other coin to pay it.
+    std::optional<CoinFence::CancelExclusions> lists;
+    if (secure && fee > 0 && fence_up()) {
+        lists = co_await fence_cancel_exclusions("cancel_offer");
+        if (!lists) fee = 0;
     }
-    json reply = co_await rpc_post("cancel_offer", payload);
-    if (reply.is_object()) reply[kFeeUsedKey] = fee;
-    co_return reply;
+    if (!lists) {
+        const json payload = {
+            {"trade_id", trade_id},
+            {"fee",      fee},
+            {"secure",   secure}
+        };
+        json reply = co_await rpc_post("cancel_offer", payload);
+        if (reply.is_object()) reply[kFeeUsedKey] = fee;
+        co_return reply;
+    }
+    // A fee to pay with the fence up (`lists` is had only then).
+    CancelBodies bodies = cancel_offer_bodies(trade_id, fee, secure, *lists);
+    auto post = [this](json body) -> asio::awaitable<json> {
+        co_return co_await rpc_post("cancel_offer", body);
+    };
+    CancelSent sent = co_await send_cancel_keeping_fee(
+        post, std::move(bodies.with_fee), std::move(bodies.without_fee), fee);
+    if (!sent.refusal.empty()) {
+        spdlog::info("[OPTIONS-FENCE] cancel of offer {}: no XCH coin outside the fence could pay "
+                     "its {} mojo fee ({}) -- sent it again without a fee",
+                     trade_id.substr(0, 12), fee, sent.refusal);
+    } else {
+        note_fenced_spend(sent.reply, "cancel of offer " + trade_id.substr(0, 12));
+    }
+    if (sent.reply.is_object()) sent.reply[kFeeUsedKey] = sent.fee;
+    co_return sent.reply;
 }
 
 asio::awaitable<json>
@@ -1191,22 +1213,41 @@ ChiaWalletRPC::cancel_offers(std::uint64_t batch_fee, bool secure)
     // to false (so only offers with an XCH leg matched -- a CAT/CAT offer
     // was never cancelled), and its paging loop breaks on the first batch
     // that matched nothing (so the scan stopped early).
-    // [FEE-COIN] A bulk cancel can hold offers of CATs alone, whose fee coin
-    // the wallet picks itself, past the exclusions: none while the fence is
-    // up.
-    if (secure && batch_fee > 0 && fence_up()) {
-        spdlog::info("[OPTIONS-FENCE] bulk cancel without a fee: the wallet would pick the "
-                     "fee coin of an offer of CATs itself, ignoring the fence");
-        batch_fee = 0;
-    }
-    json payload = make_cancel_offers_request(batch_fee, secure);
     // [OPTIONS-FENCE] Only a fee makes the wallet select a coin.
-    if (secure && batch_fee > 0) {
-        add_exclusions(payload, co_await fence_exclusions("cancel_offers"));
+    // [CANCEL-FEE 2026-12-05] As cancel_offer: a bulk cancel can hold offers
+    // of CATs alone, so with the fence up it carries the fence's coins and
+    // the amounts of its XCH coins, and keeps its fee unless those cannot be
+    // had or the wallet finds no other coin to pay it.  A refused batch
+    // leaves nothing sent; offers an earlier batch of the same call marked
+    // PENDING_CANCEL are listed again by the resend (chia 2.7.6 trade_store
+    // get_trades_between counts PENDING_CANCEL as open).
+    std::optional<CoinFence::CancelExclusions> lists;
+    if (secure && batch_fee > 0 && fence_up()) {
+        lists = co_await fence_cancel_exclusions("cancel_offers");
+        if (!lists) batch_fee = 0;
     }
-    json reply = co_await rpc_post("cancel_offers", payload);
-    if (reply.is_object()) reply[kFeeUsedKey] = batch_fee;
-    co_return reply;
+    if (!lists) {
+        const json payload = make_cancel_offers_request(batch_fee, secure);
+        json reply = co_await rpc_post("cancel_offers", payload);
+        if (reply.is_object()) reply[kFeeUsedKey] = batch_fee;
+        co_return reply;
+    }
+    // A fee to pay with the fence up (`lists` is had only then).
+    CancelBodies bodies = cancel_offers_bodies(batch_fee, secure, *lists);
+    auto post = [this](json body) -> asio::awaitable<json> {
+        co_return co_await rpc_post("cancel_offers", body);
+    };
+    CancelSent sent = co_await send_cancel_keeping_fee(
+        post, std::move(bodies.with_fee), std::move(bodies.without_fee), batch_fee);
+    if (!sent.refusal.empty()) {
+        spdlog::info("[OPTIONS-FENCE] bulk cancel: no XCH coin outside the fence could pay its "
+                     "{} mojo batch fee ({}) -- sent it again without a fee",
+                     batch_fee, sent.refusal);
+    } else {
+        note_fenced_spend(sent.reply, "bulk cancel");
+    }
+    if (sent.reply.is_object()) sent.reply[kFeeUsedKey] = sent.fee;
+    co_return sent.reply;
 }
 
 asio::awaitable<json>
@@ -1595,22 +1636,37 @@ ChiaFullNodeRPC::get_unspent_coin_records_strict(const std::string& puzzle_hash)
     co_return records;
 }
 
-asio::awaitable<std::uint64_t>
-ChiaWalletRPC::fence_safe_cancel_fee(const std::string& trade_id, std::uint64_t fee)
+asio::awaitable<std::optional<CoinFence::CancelExclusions>>
+ChiaWalletRPC::fence_cancel_exclusions(const char* what)
 {
-    if (fee == 0U || !fence_up()) co_return fee;
-    std::optional<bool> offers_xch;
-    try {
-        offers_xch = trade_record_offers_xch(co_await get_offer(trade_id, false));
-    } catch (const std::exception& e) {
-        spdlog::debug("[OPTIONS-FENCE] offer {} could not be read before its cancel: {}",
-                      trade_id, e.what());
+    if (!fence_ || !fence_->enabled()) co_return CoinFence::CancelExclusions{};
+    // The wallet broadcasts a cancel as it returns, so -- like every
+    // coin-selecting call but an offer (fence_exclusions) -- it gets a list
+    // read just now.
+    co_await fence_->refresh_now();
+    std::optional<CoinFence::CancelExclusions> lists = fence_->cancel_exclusions();
+    if (!lists) {
+        const auto snap = fence_->snapshot();
+        spdlog::warn("[OPTIONS-FENCE] {} goes without a fee: the options sub-account's coins are "
+                     "not known{}, and a cancel without a fee selects no coin",
+                     what, snap.last_error.empty() ? std::string{} : " (" + snap.last_error + ")");
     }
-    if (offers_xch.value_or(false)) co_return fee;  // its own XCH coin pays
-    spdlog::info("[OPTIONS-FENCE] cancelling offer {} without a fee: it offers no XCH, and the "
-                 "wallet would pick its fee coin itself, ignoring the fence",
-                 trade_id.substr(0, 12));
-    co_return std::uint64_t{0};
+    co_return lists;
+}
+
+void ChiaWalletRPC::note_fenced_spend(const json& reply, const std::string& what) const
+{
+    if (!fence_) return;
+    const std::vector<std::string> hits = fenced_coins_in_transactions(reply, fence_->puzzle_hashes());
+    if (hits.empty()) return;
+    std::string coins;
+    for (const auto& hit : hits) {
+        if (!coins.empty()) coins += ", ";
+        coins += hit;
+    }
+    spdlog::error("[OPTIONS-FENCE] {} spent {} coin(s) at the options address ({}): the wallet "
+                  "chose them past the fence's lists, so the options book's coins have changed",
+                  what, hits.size(), coins);
 }
 
 asio::awaitable<std::vector<std::string>>
@@ -1669,6 +1725,52 @@ void ChiaWalletRPC::add_exclusions(json& payload, const std::vector<std::string>
         out.push_back(id.rfind("0x", 0) == 0 ? id : "0x" + id);
     }
     payload["excluded_coin_ids"] = std::move(out);
+}
+
+void ChiaWalletRPC::add_excluded_amounts(json& payload, const std::vector<std::uint64_t>& amounts)
+{
+    if (amounts.empty()) return;
+    std::set<std::uint64_t> seen;
+    json out = json::array();
+    if (payload.contains("excluded_coin_amounts") && payload["excluded_coin_amounts"].is_array()) {
+        for (const auto& amount : payload["excluded_coin_amounts"]) {
+            if (!amount.is_number_integer()) continue;
+            if (!amount.is_number_unsigned() && amount.get<std::int64_t>() < 0) continue;
+            const auto value = amount.get<std::uint64_t>();
+            if (seen.insert(value).second) out.push_back(value);
+        }
+    }
+    for (const std::uint64_t value : amounts) {
+        if (seen.insert(value).second) out.push_back(value);
+    }
+    payload["excluded_coin_amounts"] = std::move(out);
+}
+
+ChiaWalletRPC::CancelBodies
+ChiaWalletRPC::cancel_offer_bodies(const std::string&                 trade_id,
+                                   std::uint64_t                      fee,
+                                   bool                               secure,
+                                   const CoinFence::CancelExclusions& lists)
+{
+    CancelBodies bodies;
+    bodies.with_fee = json{{"trade_id", trade_id}, {"fee", fee}, {"secure", secure}};
+    add_exclusions(bodies.with_fee, lists.coin_ids);
+    add_excluded_amounts(bodies.with_fee, lists.xch_amounts);
+    bodies.without_fee = json{{"trade_id", trade_id}, {"fee", std::uint64_t{0}}, {"secure", secure}};
+    return bodies;
+}
+
+ChiaWalletRPC::CancelBodies
+ChiaWalletRPC::cancel_offers_bodies(std::uint64_t                      batch_fee,
+                                    bool                               secure,
+                                    const CoinFence::CancelExclusions& lists)
+{
+    CancelBodies bodies;
+    bodies.with_fee = make_cancel_offers_request(batch_fee, secure);
+    add_exclusions(bodies.with_fee, lists.coin_ids);
+    add_excluded_amounts(bodies.with_fee, lists.xch_amounts);
+    bodies.without_fee = make_cancel_offers_request(std::uint64_t{0}, secure);
+    return bodies;
 }
 
 // ---------------------------------------------------------------------------
