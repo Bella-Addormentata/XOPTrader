@@ -2585,28 +2585,13 @@ asio::awaitable<std::vector<std::string>> OfferManager::cancel_stale(
         }
 
         // Cancel via wallet RPC (secure = true to spend the locked coin).
-        bool cancel_ok = false;
-        bool needs_emergency = false;
-        try {
-            co_await cancel_offer_charged(
-                po.offer_id, cancel_fee_for(po.offer_id), /*secure=*/true);
-            cancel_ok = true;
-        } catch (const rpc::ChiaRPCError& e) {
-            const std::string_view msg{e.what()};
-            needs_emergency =
-                msg.find("insufficient funds") != std::string_view::npos ||
-                msg.find("spendable balance") != std::string_view::npos;
-            if (!needs_emergency) {
-                logger_->error("Failed to cancel offer {}: {}",
-                               po.offer_id.substr(0, 12), e.what());
-            }
-        }
-        if (needs_emergency) {
-            cancel_ok = co_await emergency_cancel(
-                po.offer_id, "cancel_stale");
-        }
-        if (cancel_ok) {
-            state_->mark_cancel_pending(po.offer_id);
+        // [CANCEL-DEDUP 2026-12-16] Through the same guard as
+        // selective_cancel: a stuck offer that is being taken is exactly the
+        // one a blind cancel would race (cancel_dedup.hpp).
+        const GuardedCancel outcome =
+            co_await cancel_one_guarded(po.offer_id, "cancel_stale");
+        if (outcome == GuardedCancel::Sent
+            || outcome == GuardedCancel::MarkedOurs) {
             cancelled_ids.push_back(po.offer_id);
 
             logger_->info("Cancelled stale offer {} ({} tier {}, age {} blocks)",
@@ -3985,6 +3970,123 @@ std::vector<TierClassification> OfferManager::classify_tier_staleness(
 // [T5-01] selective_cancel -- cancel only stale/expired tiers
 // ---------------------------------------------------------------------------
 
+// ---------------------------------------------------------------------------
+// [CANCEL-DEDUP 2026-12-16] cancel_one_guarded -- see cancel_dedup.hpp.
+// ---------------------------------------------------------------------------
+
+asio::awaitable<OfferManager::GuardedCancel> OfferManager::cancel_one_guarded(
+    const std::string& offer_id, const char* context)
+{
+    const auto now = std::chrono::steady_clock::now();
+    // Forget unanswered cancels old enough that nothing can still be
+    // building them; the map only ever holds a few ids.
+    std::erase_if(unanswered_cancels_, [&](const auto& kv) {
+        return now - kv.second > std::chrono::hours(24);
+    });
+
+    // Ask the wallet before spending.
+    bool status_known = false;
+    int  status       = -1;
+    try {
+        const json rec = co_await wallet_->get_offer(
+            offer_id, /*file_contents=*/false);
+        if (rec.contains("status")) {
+            status       = trade_status::parse(rec["status"]);
+            status_known = trade_status::is_known(status);
+        }
+    } catch (const std::exception& e) {
+        logger_->debug("{}: status read failed for {} ({})", context,
+                       offer_id.substr(0, 12), e.what());
+    }
+
+    const auto prior = unanswered_cancels_.find(offer_id);
+    const bool had_unanswered = (prior != unanswered_cancels_.end());
+    const std::int64_t since_s = had_unanswered
+        ? std::chrono::duration_cast<std::chrono::seconds>(now - prior->second).count()
+        : 0;
+    const CancelAction action = decide_cancel_action(
+        precheck_cancel(status_known, status), had_unanswered, since_s);
+
+    switch (action) {
+        case CancelAction::MarkOurs:
+        case CancelAction::MarkObserved:
+            unanswered_cancels_.erase(offer_id);
+            state_->mark_cancel_pending(offer_id);
+            logger_->info("{}: {} already has a cancel in the wallet (status "
+                          "{}{}) -- not sending another", context,
+                          offer_id.substr(0, 12), status,
+                          action == CancelAction::MarkOurs
+                              ? ", our earlier unanswered one" : "");
+            co_return action == CancelAction::MarkOurs
+                ? GuardedCancel::MarkedOurs : GuardedCancel::MarkedObserved;
+        case CancelAction::Leave:
+            unanswered_cancels_.erase(offer_id);
+            logger_->info("{}: no cancel for {} -- wallet status {} (being "
+                          "taken, taken, closed or possibly local-only "
+                          "cancelled); detect_fills owns it", context,
+                          offer_id.substr(0, 12), status);
+            co_return GuardedCancel::Held;
+        case CancelAction::Wait:
+            logger_->info("{}: {} had a cancel with NO ANSWER {}s ago and the "
+                          "wallet still shows status {} -- waiting before "
+                          "sending another", context, offer_id.substr(0, 12),
+                          since_s, status);
+            co_return GuardedCancel::Held;
+        case CancelAction::Send:
+        default:
+            break;
+    }
+    if (had_unanswered) {
+        logger_->warn("{}: {} still PENDING_ACCEPT {}s after a cancel with NO "
+                      "ANSWER -- the wallet never built it; cancelling again",
+                      context, offer_id.substr(0, 12), since_s);
+        unanswered_cancels_.erase(offer_id);
+    }
+
+    bool needs_emergency = false;
+    try {
+        co_await cancel_offer_charged(
+            offer_id, cancel_fee_for(offer_id), /*secure=*/true);
+        state_->mark_cancel_pending(offer_id);
+        co_return GuardedCancel::Sent;
+    } catch (const rpc::ChiaRPCTransportError& e) {
+        if (cancel_counts_as_sent(/*transport_error=*/true,
+                                  rpc::cancel_possibly_submitted(
+                                      e.curl_code(), e.http_code()))) {
+            unanswered_cancels_[offer_id] = std::chrono::steady_clock::now();
+            logger_->warn("{}: cancel of {} got NO ANSWER ({}) -- remembered; "
+                          "not re-sent until the wallet shows whether it was "
+                          "built", context, offer_id.substr(0, 12), e.what());
+            co_return GuardedCancel::Unanswered;
+        }
+        logger_->error("{}: failed to cancel {}: {}", context,
+                       offer_id.substr(0, 12), e.what());
+        co_return GuardedCancel::Failed;
+    } catch (const rpc::ChiaRPCError& e) {
+        const std::string_view msg{e.what()};
+        needs_emergency =
+            msg.find("insufficient funds") != std::string_view::npos ||
+            msg.find("spendable balance") != std::string_view::npos;
+        if (!needs_emergency) {
+            logger_->error("{}: failed to cancel {}: {}", context,
+                           offer_id.substr(0, 12), e.what());
+            co_return GuardedCancel::Failed;
+        }
+    }
+
+    emergency_unanswered_ = false;
+    const bool ok = co_await emergency_cancel(offer_id, context);
+    if (ok) {
+        state_->mark_cancel_pending(offer_id);
+        co_return GuardedCancel::Sent;
+    }
+    if (emergency_unanswered_) {
+        unanswered_cancels_[offer_id] = std::chrono::steady_clock::now();
+        co_return GuardedCancel::Unanswered;
+    }
+    co_return GuardedCancel::Failed;
+}
+
 asio::awaitable<std::vector<std::string>> OfferManager::selective_cancel(
     const std::vector<std::string>& stale_ids)
 {
@@ -3999,80 +4101,14 @@ asio::awaitable<std::vector<std::string>> OfferManager::selective_cancel(
         if (existing.cancel_pending) {
             continue;
         }
-
-        // [CANCEL-DEDUP 2026-12-16] Ask the wallet before spending: only a
-        // PENDING_ACCEPT offer gets a new secure cancel (cancel_dedup.hpp).
-        bool status_known = false;
-        int  status       = -1;
-        try {
-            const json rec = co_await wallet_->get_offer(
-                offer_id, /*file_contents=*/false);
-            if (rec.contains("status")) {
-                status       = trade_status::parse(rec["status"]);
-                status_known = trade_status::is_known(status);
-            }
-        } catch (const std::exception& e) {
-            logger_->debug("selective_cancel: status read failed for {} ({}) "
-                           "-- cancelling as before", offer_id.substr(0, 12),
-                           e.what());
-        }
-        const CancelPrecheck pre = precheck_cancel(status_known, status);
-        if (pre == CancelPrecheck::AlreadyCancelling) {
-            state_->mark_cancel_pending(offer_id);
-            cancelled_ids.push_back(offer_id);
-            logger_->info("selective_cancel: {} already has a cancel in the "
-                          "wallet (status {}) -- not sending another",
-                          offer_id.substr(0, 12), status);
-            continue;
-        }
-        if (pre == CancelPrecheck::LeaveToDetectFills) {
-            logger_->info("selective_cancel: {} is being taken or is closed "
-                          "(wallet status {}) -- no cancel; detect_fills owns it",
-                          offer_id.substr(0, 12), status);
-            continue;
-        }
-
-        bool cancel_ok = false;
-        bool needs_emergency = false;
-        try {
-            co_await cancel_offer_charged(
-                offer_id, cancel_fee_for(offer_id), /*secure=*/true);
-            cancel_ok = true;
-        } catch (const rpc::ChiaRPCTransportError& e) {
-            // [CANCEL-DEDUP] NO ANSWER is not a refusal. The wallet may have
-            // built the spend: re-sending it next heartbeat is how two spends
-            // of one coin were made on 2026-12-12. Count it as sent; the S14
-            // escalation proves it on wallet and chain before any re-cancel.
-            if (cancel_counts_as_sent(/*transport_error=*/true,
-                                      rpc::cancel_possibly_submitted(
-                                          e.curl_code(), e.http_code()))) {
-                logger_->warn("selective_cancel: cancel of {} got NO ANSWER "
-                              "({}) -- treated as sent; marked cancel_pending "
-                              "for the S14 escalation, not re-sent",
-                              offer_id.substr(0, 12), e.what());
-                cancel_ok = true;
-            } else {
-                logger_->error("selective_cancel: failed to cancel {}: {}",
-                               offer_id.substr(0, 12), e.what());
-            }
-        } catch (const rpc::ChiaRPCError& e) {
-            const std::string_view msg{e.what()};
-            needs_emergency =
-                msg.find("insufficient funds") != std::string_view::npos ||
-                msg.find("spendable balance") != std::string_view::npos;
-            if (!needs_emergency) {
-                logger_->error("selective_cancel: failed to cancel {}: {}",
-                               offer_id.substr(0, 12), e.what());
-            }
-        }
-        if (needs_emergency)
-            cancel_ok = co_await emergency_cancel(
-                offer_id, "selective_cancel");
-        if (cancel_ok) {
-            if (!state_->mark_cancel_pending(offer_id)) {
-                logger_->warn("selective_cancel: offer {} already removed "
-                              "from state", offer_id.substr(0, 12));
-            }
+        // [CANCEL-DEDUP 2026-12-16] cancel_one_guarded marks cancel_pending
+        // itself. Only a cancel that went out (now, or earlier unanswered and
+        // now seen in the wallet) is reported: a reported id frees its tier
+        // for a replacement and is booked a fee.
+        const GuardedCancel outcome =
+            co_await cancel_one_guarded(offer_id, "selective_cancel");
+        if (outcome == GuardedCancel::Sent
+            || outcome == GuardedCancel::MarkedOurs) {
             cancelled_ids.push_back(offer_id);
             logger_->debug("selective_cancel: cancelled {}",
                            offer_id.substr(0, 12));
@@ -4393,11 +4429,13 @@ asio::awaitable<std::vector<std::string>> OfferManager::reconcile_offers(
 // [ORPHAN-SWEEP 2026-12-16] sweep_untracked_offers -- see orphan_sweep.hpp.
 // ---------------------------------------------------------------------------
 
-asio::awaitable<std::vector<PendingOffer>> OfferManager::sweep_untracked_offers(
-    BlockHeight current_block)
+asio::awaitable<OfferManager::OrphanSweepResult>
+OfferManager::sweep_untracked_offers(BlockHeight current_block)
 {
-    std::vector<PendingOffer> adopted;
+    OrphanSweepResult result;
+    std::vector<PendingOffer>& adopted = result.adopted;
     std::size_t unattributed = 0;
+    bool read_failed = false;
 
     constexpr std::int64_t kPageSize = 50;
     // A wallet with more pending offers than this is not one this engine
@@ -4414,7 +4452,8 @@ asio::awaitable<std::vector<PendingOffer>> OfferManager::sweep_untracked_offers(
                 /*sort_key=*/"RELEVANCE", /*reverse=*/false);
         } catch (const rpc::ChiaRPCError& e) {
             logger_->warn("[orphan-sweep] get_all_offers failed: {} -- "
-                          "sweep ends here", e.what());
+                          "sweep ends here and stays due", e.what());
+            read_failed = true;
             break;
         }
 
@@ -4437,8 +4476,21 @@ asio::awaitable<std::vector<PendingOffer>> OfferManager::sweep_untracked_offers(
             if (tracked || !pending_accept) {
                 continue;
             }
-            auto parsed = try_parse_wallet_offer(rec, current_block);
-            if (!sweep_adopts(tracked, pending_accept, parsed.has_value())) {
+            // Exactly one asset each way and a real price: try_parse_wallet_offer
+            // only checks that the pair's two legs are PRESENT, so an offer
+            // carrying a third asset would be adopted as a plain two-leg
+            // order with that asset left out of its price -- and then
+            // cancelled by the ladder. Such an offer is not one the engine
+            // makes; leave it alone.
+            const bool two_leg = rec.contains("summary")
+                && rec["summary"].is_object()
+                && summary_side(rec["summary"], "offered").size() == 1
+                && summary_side(rec["summary"], "requested").size() == 1;
+            auto parsed = two_leg ? try_parse_wallet_offer(rec, current_block)
+                                  : std::nullopt;
+            const bool priced = parsed.has_value()
+                && parsed->price > 0 && parsed->size > 0;
+            if (!sweep_adopts(tracked, pending_accept, priced)) {
                 ++unattributed;
                 continue;
             }
@@ -4461,12 +4513,16 @@ asio::awaitable<std::vector<PendingOffer>> OfferManager::sweep_untracked_offers(
         offset += kPageSize;
     }
 
+    // Hitting kMaxPages still counts as done: a wallet with that many pending
+    // offers is not one this engine made, and re-reading it every heartbeat
+    // would only load the wallet.
+    result.complete = !read_failed;
     if (unattributed > 0) {
         logger_->info("[orphan-sweep] {} untracked PENDING_ACCEPT offer(s) "
                       "match no configured pair -- left alone (they may be "
                       "the operator's own)", unattributed);
     }
-    co_return adopted;
+    co_return result;
 }
 
 // ---------------------------------------------------------------------------
@@ -6487,6 +6543,13 @@ asio::awaitable<bool> OfferManager::emergency_cancel(
                       context, offer_id.substr(0, 12));
         co_return false;
     }
+    // [CANCEL-DEDUP 2026-12-16] A secure attempt that got NO ANSWER may have
+    // been built: the next rung would spend the same coin again. Stop there.
+    const auto unanswered = [](const std::exception& e) {
+        const auto* t = dynamic_cast<const rpc::ChiaRPCTransportError*>(&e);
+        return t != nullptr
+            && rpc::cancel_possibly_submitted(t->curl_code(), t->http_code());
+    };
     try {
         // When prefer_zero_fee is set (UTXO liberation), try the fee=0
         // secure cancel FIRST so we don't burn spendable XCH on fees.
@@ -6499,6 +6562,13 @@ asio::awaitable<bool> OfferManager::emergency_cancel(
                     offer_id, 0, /*secure=*/true);
                 zero_ok = true;
             } catch (const std::exception& e) {
+                if (unanswered(e)) {
+                    emergency_unanswered_ = true;
+                    logger_->warn("{}: zero-fee secure cancel of {} got NO "
+                                  "ANSWER ({}) -- stopping here",
+                                  context, offer_id.substr(0, 12), e.what());
+                    co_return false;
+                }
                 logger_->debug("{}: zero-fee secure cancel failed for {}: {}",
                                context, offer_id.substr(0, 12), e.what());
             }
@@ -6547,6 +6617,13 @@ asio::awaitable<bool> OfferManager::emergency_cancel(
                         static_cast<std::uint64_t>(attempt_fee),
                         /*secure=*/true);
                 } catch (const rpc::ChiaRPCError& e) {
+                    if (unanswered(e)) {
+                        emergency_unanswered_ = true;
+                        logger_->warn("{}: emergency cancel of {} got NO "
+                                      "ANSWER ({}) -- stopping the fee ladder",
+                                      context, offer_id.substr(0, 12), e.what());
+                        co_return false;
+                    }
                     rpc_failed = true;
                     const std::string_view msg{e.what()};
                     insufficient =
@@ -6585,6 +6662,13 @@ asio::awaitable<bool> OfferManager::emergency_cancel(
                     offer_id, 0, /*secure=*/true);
                 secure_zero_ok = true;
             } catch (const rpc::ChiaRPCError& e) {
+                if (unanswered(e)) {
+                    emergency_unanswered_ = true;
+                    logger_->warn("{}: secure cancel fee=0 of {} got NO "
+                                  "ANSWER ({}) -- stopping here",
+                                  context, offer_id.substr(0, 12), e.what());
+                    co_return false;
+                }
                 logger_->debug("{}: secure cancel fee=0 failed for {}: {}",
                                context, offer_id.substr(0, 12), e.what());
             } catch (const std::exception& e) {

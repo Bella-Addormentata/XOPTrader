@@ -300,8 +300,10 @@ def test_offer_manager_cancels_pay_cancel_fee_for_not_the_single_fee():
     text = _strip_line_comments(_read(OFFER_MANAGER))
     calls = _call_arguments(text, "cancel_offer_charged")
     per_offer = [a for a in calls if "cancel_fee_for(" in a]
-    assert len(per_offer) == 6, (
-        "expected the six per-offer cancel sites to pay cancel_fee_for(); found %d: %r"
+    # [review #273] Five: selective_cancel and cancel_stale now share one
+    # site, OfferManager::cancel_one_guarded (cancel_dedup.hpp).
+    assert len(per_offer) == 5, (
+        "expected the five per-offer cancel sites to pay cancel_fee_for(); found %d: %r"
         % (len(per_offer), per_offer))
     # No per-offer cancel may still pay the single dynamic fee directly.  (The
     # bulk cancel_offers_charged sweep keeps it: one batch fee for a whole book.)

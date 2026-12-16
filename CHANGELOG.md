@@ -16,13 +16,17 @@ answered, the engine treated it as refused and sent it again on the next
 heartbeat. The wallet had built the first one anyway, so two spends of one
 coin went out (2026-12-12 10:38 and 10:39 CT). At most one can land; the
 other stays in the wallet as a transaction the node refuses with
-DOUBLE_SPEND. A cancel that gets no answer now counts as sent: the offer is
-marked cancel-pending, and the existing stuck-cancel escalation re-sends it
-only after checking the wallet and the chain. Before any cancel, the engine
-also reads the offer's status in the wallet. It sends one only when the offer
-is still open (PENDING_ACCEPT). It sends none when a cancel is already there,
-or when the offer is being taken: a cancel then would race the take for the
-same coin.
+DOUBLE_SPEND. Every per-offer cancel (stale refresh and stuck-offer cancel
+alike) now reads the offer's wallet status first and sends only while the
+offer is still open (PENDING_ACCEPT). It sends nothing when a cancel is
+already in flight, when the offer is being taken (a cancel then would race
+the take for the same coin), or when it shows a cancel that may have been
+local-only. A cancel that gets no answer is remembered, not counted as sent.
+Its offer keeps its tier and books no fee. The next time it is due, the
+wallet decides: if it shows our cancel, it is counted then; if the offer is
+still open three minutes later, the cancel was never built and is sent
+again. The low-fee fallback ladder also stops at the first unanswered
+attempt instead of trying the next fee.
 
 **Offers the engine lost.** Eleven XCH/DBX bids were live in the wallet but
 in neither the engine's memory nor offer_log, 3 to 5 days old. They came from
@@ -35,16 +39,20 @@ sweep now runs every 20 blocks whatever that setting says, plus 1 and 5
 blocks after any create that got no answer. It picks up each open wallet
 offer that belongs to a configured pair and isn't tracked, and records it in
 offer_log. The normal pricing rules then cancel it if it is off the market.
-An open offer that matches no configured pair is left alone, since it may be
-one the operator made by hand.
+The sweep runs before anything is posted, and it adopts only offers of
+exactly the pair's two assets: any other open offer is left alone, since it
+may be one the operator made by hand. A sweep whose wallet read fails stays
+due, and an offer_log write that fails is retried.
 
-**Dead wallet records.** A transaction every peer refused as DOUBLE_SPEND can
-never confirm. The stuck-transaction cleanup now counts it as stuck at any
-age, instead of as fresh while it is young. The cleanup deletes a wallet's
-unconfirmed transactions only when none is fresh. That rule is unchanged, but
-after it holds, the cleanup now tries again 2 blocks later instead of 20, so
-it catches the first moment nothing is in flight. Eight such records had sat
-in the XCH wallet for four to five days.
+**Dead wallet records.** A transaction every peer refused as DOUBLE_SPEND
+cannot confirm unless a reorg unspends its input. The stuck-transaction
+cleanup now counts it as stuck once it is 10 minutes old, without the
+tripled wait a broadcast transaction otherwise gets. The cleanup deletes a
+wallet's unconfirmed transactions only when none is fresh. That rule is
+unchanged, but after it holds, the cleanup now tries that wallet again 2
+blocks later instead of 20, whether or not the wallet shows pending change,
+so it catches the first moment nothing is in flight. Eight such records had
+sat in the XCH wallet for four to five days.
 
 ## [0.10.60] — 2026-12-07 — stale wallet records no longer stop XCH/wUSDC.b from posting, and cancels of CAT offers pay their fee again while the options fence is up
 

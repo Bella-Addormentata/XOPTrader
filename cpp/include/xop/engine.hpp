@@ -3454,6 +3454,9 @@ private:
     // scheduled follow-ups for.
     execution::OrphanSweepSchedule orphan_sweep_schedule_;
     std::uint64_t orphan_sweep_seen_no_answers_{0};
+    // Adopted offers whose offer_log row is still owed (persist_swept_offers).
+    std::set<std::string> swept_unpersisted_;
+    asio::awaitable<void> persist_swept_offers(BlockHeight block_height);
 
     // -- Stuck transaction pruning cooldown ----------------------------------
     // Block height of the last stuck-transaction prune attempt.  Limits
@@ -3461,13 +3464,19 @@ private:
     // hammering the wallet RPC every heartbeat.
     BlockHeight last_stuck_tx_prune_block_{0};
     static constexpr uint32_t kStuckTxPruneInterval{20};  // ~17 min
-    // [DEAD-ROW 2026-12-16] After a prune that HELD (stuck rows beside a
-    // fresh one), try again this many blocks later rather than a full
+    // [DEAD-ROW 2026-12-16] After a prune of a wallet that HELD (stuck rows
+    // beside a fresh one), try THAT wallet again this many blocks later,
+    // with or without pending change, rather than a full shared
     // kStuckTxPruneInterval: the delete needs a moment with nothing in
     // flight, and at 20-block spacing the live wallet never met one in five
     // days. Must stay below kStuckTxPruneInterval.
     static constexpr uint32_t kStuckTxPruneHeldRetry{2};
     static_assert(kStuckTxPruneHeldRetry < kStuckTxPruneInterval);
+    // [DEAD-ROW] Per wallet: the block its held prune is retried at.
+    std::map<std::int64_t, BlockHeight> prune_held_retry_at_;
+    void note_prune_held(std::int64_t wid, BlockHeight block_height);
+    [[nodiscard]] bool prune_held_retry_due(std::int64_t wid,
+                                            BlockHeight  block_height) const;
 
     // Per wallet id, the number of consecutive heartbeat blocks (Step 8s) in
     // which that wallet showed pending_change > 0.  After

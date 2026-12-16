@@ -125,7 +125,8 @@ enum class StuckRowClass {
 ///
 /// DOUBLE_SPEND is the node's word that an input coin is ALREADY SPENT on
 /// chain (a mempool clash is MEMPOOL_CONFLICT, a different error), so such a
-/// row can never confirm, whatever its age. On 2026-12-16 the trading wallet
+/// row cannot confirm unless a reorg unspends that input (see
+/// classify_stuck_row_seen for the age it still needs). On 2026-12-16 the trading wallet
 /// held eight of them, 98-118 h old: losing secure cancels of offers that a
 /// take or another cancel had already spent. They are not "fresh" and must
 /// not veto the delete as if they were in flight.
@@ -140,8 +141,17 @@ enum class StuckRowClass {
     return peers > 0 && double_spend_peers == peers;
 }
 
-/// classify_stuck_row with the dead-row rule above applied first: a row
-/// every peer refused as DOUBLE_SPEND is PastThreshold at any age.
+/// classify_stuck_row with the dead-row rule above applied: a row every peer
+/// refused as DOUBLE_SPEND is stuck once it is past the BASE threshold, even
+/// though it carries a spend bundle (which would otherwise triple it).
+///
+/// [review #273] Not at ANY age. The node's DOUBLE_SPEND checks the chain as
+/// it stood then, and a reorg can unspend that input and make the row viable
+/// again. The base threshold (600 s as Step 8 calls it, ~11 blocks) is far
+/// deeper than a Chia reorg, so the row is still deletable well inside the
+/// hold that kept the 2026-12-16 rows for days -- what blocked those was the
+/// fresh row beside them, which the shorter held retry addresses -- while a
+/// refusal seconds old authorises nothing. An unreadable age stays fresh.
 [[nodiscard]] constexpr StuckRowClass classify_stuck_row_seen(
     bool         confirmed,
     bool         age_known,
@@ -151,7 +161,11 @@ enum class StuckRowClass {
     bool         refused_as_double_spend) noexcept
 {
     if (confirmed) return StuckRowClass::Confirmed;
-    if (refused_as_double_spend) return StuckRowClass::PastThreshold;
+    if (refused_as_double_spend) {
+        return (age_known && age_seconds >= max_age_seconds)
+                   ? StuckRowClass::PastThreshold
+                   : StuckRowClass::FreshOrUnknown;
+    }
     return classify_stuck_row(confirmed, age_known, age_seconds,
                               has_spend_bundle, max_age_seconds);
 }

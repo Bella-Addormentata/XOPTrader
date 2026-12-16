@@ -1077,10 +1077,16 @@ public:
      * only counted (orphan_sweep.hpp says why). Runs whatever
      * strategy.reconciliation_interval_blocks says.
      *
-     * @return The offers it adopted, for the caller to persist to offer_log.
-     *         A wallet error ends the sweep with what it had.
+     * @return The offers it adopted, for the caller to persist to offer_log,
+     *         and whether it read the whole pending region. A wallet error
+     *         ends the sweep with what it had and complete == false, so the
+     *         caller keeps the sweep due.
      */
-    asio::awaitable<std::vector<PendingOffer>> sweep_untracked_offers(
+    struct OrphanSweepResult {
+        std::vector<PendingOffer> adopted;
+        bool                      complete{false};
+    };
+    asio::awaitable<OrphanSweepResult> sweep_untracked_offers(
         BlockHeight current_block);
 
     /// [ORPHAN-SWEEP] Creates that ended with NO ANSWER since construction
@@ -1378,11 +1384,42 @@ public:
      * @param prefer_zero_fee  If true, try fee=0 secure cancel before the
      *                         descending fee loop (default: false).
      * @return true if the emergency cancel succeeded, false otherwise.
+     *
+     * [CANCEL-DEDUP 2026-12-16] A secure attempt that gets NO ANSWER
+     * (rpc::cancel_possibly_submitted) ends the ladder at once -- the wallet
+     * may have built it, and the next rung would spend the same coin again --
+     * returns false, and sets emergency_unanswered_ so a guarded caller can
+     * remember it like any other unanswered cancel.
      */
     asio::awaitable<bool> emergency_cancel(
         const std::string& offer_id,
         const std::string& context,
         bool prefer_zero_fee = false);
+
+    /// [CANCEL-DEDUP 2026-12-16] Outcome of cancel_one_guarded().
+    enum class GuardedCancel {
+        Sent,            ///< A cancel went out now; mark and report it.
+        MarkedOurs,      ///< Our earlier unanswered cancel is in the wallet.
+        MarkedObserved,  ///< Someone else's cancel is in flight; not reported.
+        Held,            ///< Nothing sent: being taken, closed, or settling.
+        Unanswered,      ///< Sent but NO ANSWER; remembered, not reported.
+        Failed,          ///< The wallet refused, or nothing could be sent.
+    };
+
+    /// [CANCEL-DEDUP 2026-12-16] One secure cancel behind cancel_dedup.hpp's
+    /// rules: read the wallet status first, never re-send a cancel that may
+    /// still be building, and remember one that got NO ANSWER. Marks
+    /// cancel_pending itself for Sent, MarkedOurs and MarkedObserved; the
+    /// caller reports only Sent and MarkedOurs (a tier freed, a fee spent).
+    asio::awaitable<GuardedCancel> cancel_one_guarded(
+        const std::string& offer_id, const char* context);
+
+    /// [CANCEL-DEDUP] Cancels that got NO ANSWER, by trade id, and when.
+    std::unordered_map<std::string, std::chrono::steady_clock::time_point>
+        unanswered_cancels_;
+    /// [CANCEL-DEDUP] Set by emergency_cancel when its ladder ended on a
+    /// secure attempt that got NO ANSWER.
+    bool emergency_unanswered_{false};
 
     /**
      * @brief Parse a wallet trade record into a PendingOffer.

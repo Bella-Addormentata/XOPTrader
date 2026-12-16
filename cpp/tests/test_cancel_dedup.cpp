@@ -5,7 +5,7 @@
 // one offer (a cancel that timed out was sent again), eleven live XCH/DBX bids
 // no part of the engine knew about (creates that got NO ANSWER), and eight
 // DOUBLE_SPEND rows the pruner never cleared (a fresh row always sat beside
-// them). See cancel_dedup.hpp, orphan_sweep.hpp and stuck_tx_verdict.hpp.
+// them). Revised after review on #273. See cancel_dedup.hpp, orphan_sweep.hpp and stuck_tx_verdict.hpp.
 //
 // SCOPE, stated honestly: these drive the DECISIONS. That selective_cancel,
 // sweep_untracked_offers and prune_stuck_transactions call them, and read the
@@ -49,8 +49,14 @@ TEST(CancelDedup, ACancelAlreadyInTheWalletIsNotSentAgain)
     // PENDING_CANCEL; a second secure cancel spent the same coin again.
     EXPECT_EQ(precheck_cancel(true, st::kPendingCancel),
               CancelPrecheck::AlreadyCancelling);
+}
+
+TEST(CancelDedup, ALocalOnlyCancelFreesNothing)
+{
+    // [review #273] CANCELLED may be an insecure local cancel: the offer is
+    // still takeable, so it is neither re-cancelled nor counted as closed.
     EXPECT_EQ(precheck_cancel(true, st::kCancelled),
-              CancelPrecheck::AlreadyCancelling);
+              CancelPrecheck::LeaveToDetectFills);
 }
 
 TEST(CancelDedup, AnOfferBeingTakenIsNeverCancelled)
@@ -86,6 +92,55 @@ TEST(CancelDedup, AFailureBeforeTheRequestWasWrittenIsNotSent)
     // A wallet refusal is an answer, not a transport failure.
     EXPECT_FALSE(cancel_counts_as_sent(false, true));
     EXPECT_FALSE(cancel_counts_as_sent(false, false));
+}
+
+// -- decide_cancel_action: a cancel that got NO ANSWER ------------------------
+
+using xop::execution::CancelAction;
+using xop::execution::decide_cancel_action;
+using xop::execution::kUnansweredCancelSettleSeconds;
+
+TEST(CancelDedup, OurUnansweredCancelSeenInTheWalletIsReportedAsOurs)
+{
+    // Its fee was spent and its tier may be freed now.
+    EXPECT_EQ(decide_cancel_action(CancelPrecheck::AlreadyCancelling, true, 40),
+              CancelAction::MarkOurs);
+}
+
+TEST(CancelDedup, SomeoneElsesCancelIsMarkedButNotReported)
+{
+    // [review #273] No fee booked for a cancel this process did not send.
+    EXPECT_EQ(decide_cancel_action(CancelPrecheck::AlreadyCancelling, false, 0),
+              CancelAction::MarkObserved);
+}
+
+TEST(CancelDedup, AnUnansweredCancelIsNotResentWhileItMayStillBeBuilding)
+{
+    EXPECT_EQ(decide_cancel_action(CancelPrecheck::Send, true, 0),
+              CancelAction::Wait);
+    EXPECT_EQ(decide_cancel_action(CancelPrecheck::Send, true,
+                                   kUnansweredCancelSettleSeconds - 1),
+              CancelAction::Wait);
+}
+
+TEST(CancelDedup, StillOpenAfterTheSettleWindowMeansItWasNeverBuilt)
+{
+    // [review #273] Recovery needs no escalation switch: the offer is
+    // cancelled again by the same path once the wallet has had time.
+    EXPECT_EQ(decide_cancel_action(CancelPrecheck::Send, true,
+                                   kUnansweredCancelSettleSeconds),
+              CancelAction::Send);
+}
+
+TEST(CancelDedup, WithoutAnUnansweredCancelTheStatusAloneDecides)
+{
+    EXPECT_EQ(decide_cancel_action(CancelPrecheck::Send, false, 0),
+              CancelAction::Send);
+    EXPECT_EQ(decide_cancel_action(CancelPrecheck::LeaveToDetectFills, false, 0),
+              CancelAction::Leave);
+    EXPECT_EQ(decide_cancel_action(CancelPrecheck::LeaveToDetectFills, true, 999),
+              CancelAction::Leave)
+        << "being taken outranks a remembered cancel";
 }
 
 // -- orphan_sweep.hpp --------------------------------------------------------
@@ -165,17 +220,28 @@ TEST(DeadRow, OnePeerThatDidNotRefuseKeepsItAlive)
     EXPECT_FALSE(row_refused_as_double_spend(0, 0)) << "never sent: no evidence";
 }
 
-TEST(DeadRow, ADeadRowIsStuckAtAnyAge)
+TEST(DeadRow, ADeadRowSkipsTheBundleTripleButKeepsTheBaseAge)
 {
-    // A broadcast cancel 60 s old would be fresh (3x 600 s window) ...
-    EXPECT_EQ(classify_stuck_row(false, true, 60, true, 600),
+    // A broadcast cancel 700 s old would still be fresh (3x 600 s window) ...
+    EXPECT_EQ(classify_stuck_row(false, true, 700, true, 600),
               StuckRowClass::FreshOrUnknown);
-    // ... unless the node already said its coin is spent.
-    EXPECT_EQ(classify_stuck_row_seen(false, true, 60, true, 600, true),
+    // ... unless every peer said its coin is already spent.
+    EXPECT_EQ(classify_stuck_row_seen(false, true, 700, true, 600, true),
               StuckRowClass::PastThreshold);
+    EXPECT_EQ(classify_stuck_row_seen(false, true, 600, true, 600, true),
+              StuckRowClass::PastThreshold) << "inclusive, like the base rule";
+}
+
+TEST(DeadRow, AFreshRefusalAuthorisesNothing)
+{
+    // [review #273] A reorg can unspend the input: a refusal seconds old is
+    // not proof the row is dead.
+    EXPECT_EQ(classify_stuck_row_seen(false, true, 5, true, 600, true),
+              StuckRowClass::FreshOrUnknown);
+    EXPECT_EQ(classify_stuck_row_seen(false, true, 599, false, 600, true),
+              StuckRowClass::FreshOrUnknown);
     EXPECT_EQ(classify_stuck_row_seen(false, false, 0, true, 600, true),
-              StuckRowClass::PastThreshold)
-        << "even with an unreadable age";
+              StuckRowClass::FreshOrUnknown) << "an unreadable age stays fresh";
 }
 
 TEST(DeadRow, NotDeadMeansTheOldRuleExactly)
