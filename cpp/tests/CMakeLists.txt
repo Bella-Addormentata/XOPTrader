@@ -139,6 +139,7 @@ add_executable(xop_tests
     test_offer_min_input_coin.cpp
     test_wallet_requests.cpp
     test_stuck_tx_verdict.cpp
+    test_cancel_dedup.cpp
     test_wallet_circuit.cpp
     test_wallet_sync_watch.cpp
     test_rpc_transport_evidence.cpp

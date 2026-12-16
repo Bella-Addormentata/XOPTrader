@@ -7,6 +7,45 @@ Versioning follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### A cancel is no longer sent twice, lost offers are found while the engine runs, and dead wallet records are cleared
+
+Found on 2026-12-16 on the trading wallet, which had run for five days.
+
+**Two cancels of one offer.** When a cancel timed out before the wallet
+answered, the engine treated it as refused and sent it again on the next
+heartbeat. The wallet had built the first one anyway, so two spends of one
+coin went out (2026-12-12 10:38 and 10:39 CT). At most one can land; the
+other stays in the wallet as a transaction the node refuses with
+DOUBLE_SPEND. A cancel that gets no answer now counts as sent: the offer is
+marked cancel-pending, and the existing stuck-cancel escalation re-sends it
+only after checking the wallet and the chain. Before any cancel, the engine
+also reads the offer's status in the wallet. It sends one only when the offer
+is still open (PENDING_ACCEPT). It sends none when a cancel is already there,
+or when the offer is being taken: a cancel then would race the take for the
+same coin.
+
+**Offers the engine lost.** Eleven XCH/DBX bids were live in the wallet but
+in neither the engine's memory nor offer_log, 3 to 5 days old. They came from
+creates that timed out after the wallet had received them. They held 3,676
+DBX, so new XCH/DBX bids failed for lack of spendable DBX, and they paid
+74.9–79.3 DBX per XCH against a fair value of 74.6. The engine only looked
+for such offers at start-up; the periodic reconcile that would also find them
+is off in the live config (`reconciliation_interval_blocks: 0`). A light
+sweep now runs every 20 blocks whatever that setting says, plus 1 and 5
+blocks after any create that got no answer. It picks up each open wallet
+offer that belongs to a configured pair and isn't tracked, and records it in
+offer_log. The normal pricing rules then cancel it if it is off the market.
+An open offer that matches no configured pair is left alone, since it may be
+one the operator made by hand.
+
+**Dead wallet records.** A transaction every peer refused as DOUBLE_SPEND can
+never confirm. The stuck-transaction cleanup now counts it as stuck at any
+age, instead of as fresh while it is young. The cleanup deletes a wallet's
+unconfirmed transactions only when none is fresh. That rule is unchanged, but
+after it holds, the cleanup now tries again 2 blocks later instead of 20, so
+it catches the first moment nothing is in flight. Eight such records had sat
+in the XCH wallet for four to five days.
+
 ## [0.10.60] — 2026-12-07 — stale wallet records no longer stop XCH/wUSDC.b from posting, and cancels of CAT offers pay their fee again while the options fence is up
 
 ### Stale wallet records no longer stop XCH/wUSDC.b from posting (#271)

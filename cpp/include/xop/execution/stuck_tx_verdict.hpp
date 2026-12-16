@@ -120,6 +120,42 @@ enum class StuckRowClass {
     return !confirmed && age_known && age_seconds >= window_seconds;
 }
 
+/// [DEAD-ROW 2026-12-16] Was this row refused as DOUBLE_SPEND by every peer
+/// it was sent to?
+///
+/// DOUBLE_SPEND is the node's word that an input coin is ALREADY SPENT on
+/// chain (a mempool clash is MEMPOOL_CONFLICT, a different error), so such a
+/// row can never confirm, whatever its age. On 2026-12-16 the trading wallet
+/// held eight of them, 98-118 h old: losing secure cancels of offers that a
+/// take or another cancel had already spent. They are not "fresh" and must
+/// not veto the delete as if they were in flight.
+///
+/// Every peer, not some: the array is per PEER (review #163 r9), and one
+/// peer's refusal says nothing about a peer that accepted it.
+/// @param peers                entries in the row's sent_to array.
+/// @param double_spend_peers   entries whose error is "DOUBLE_SPEND".
+[[nodiscard]] constexpr bool row_refused_as_double_spend(
+    int peers, int double_spend_peers) noexcept
+{
+    return peers > 0 && double_spend_peers == peers;
+}
+
+/// classify_stuck_row with the dead-row rule above applied first: a row
+/// every peer refused as DOUBLE_SPEND is PastThreshold at any age.
+[[nodiscard]] constexpr StuckRowClass classify_stuck_row_seen(
+    bool         confirmed,
+    bool         age_known,
+    std::int64_t age_seconds,
+    bool         has_spend_bundle,
+    std::int64_t max_age_seconds,
+    bool         refused_as_double_spend) noexcept
+{
+    if (confirmed) return StuckRowClass::Confirmed;
+    if (refused_as_double_spend) return StuckRowClass::PastThreshold;
+    return classify_stuck_row(confirmed, age_known, age_seconds,
+                              has_spend_bundle, max_age_seconds);
+}
+
 }  // namespace xop::execution
 
 #endif  // XOP_EXECUTION_STUCK_TX_VERDICT_HPP

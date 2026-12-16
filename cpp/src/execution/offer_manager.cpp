@@ -25,12 +25,14 @@
 
 #include <xop/execution/asset_reserve.hpp>
 
+#include <xop/execution/cancel_dedup.hpp>
 #include <xop/execution/cancel_escalation.hpp>
 #include <xop/execution/cancel_retry.hpp>
 #include <xop/execution/coin_manager.hpp>
 #include <xop/execution/cross_guard.hpp>
 #include <xop/execution/fee_feedback.hpp>
 #include <xop/execution/fill_proof.hpp>
+#include <xop/execution/orphan_sweep.hpp>
 #include <xop/execution/stuck_tx_verdict.hpp>
 #include <xop/execution/summary_offer.hpp>
 #include <xop/execution/wallet_circuit.hpp>
@@ -101,6 +103,14 @@ namespace trade_status {
     constexpr bool written_by_a_cancel(int status) noexcept {
         return status == kPendingCancel || status == kCancelled;
     }
+
+    // [CANCEL-DEDUP 2026-12-16] cancel_dedup.hpp decides on the same codes.
+    static_assert(kPendingAccept  == cancel_dedup_status::kPendingAccept);
+    static_assert(kPendingConfirm == cancel_dedup_status::kPendingConfirm);
+    static_assert(kPendingCancel  == cancel_dedup_status::kPendingCancel);
+    static_assert(kCancelled      == cancel_dedup_status::kCancelled);
+    static_assert(kConfirmed      == cancel_dedup_status::kConfirmed);
+    static_assert(kFailed         == cancel_dedup_status::kFailed);
 }  // namespace trade_status
 
 // ---------------------------------------------------------------------------
@@ -3459,6 +3469,7 @@ void OfferManager::note_create_outcome_unknown(
     if (create_outcome_unknown_flag_ != nullptr) {
         *create_outcome_unknown_flag_ = true;
     }
+    ++create_no_answer_count_;
 }
 
 std::uint64_t OfferManager::current_fee() const noexcept
@@ -3988,12 +3999,62 @@ asio::awaitable<std::vector<std::string>> OfferManager::selective_cancel(
         if (existing.cancel_pending) {
             continue;
         }
+
+        // [CANCEL-DEDUP 2026-12-16] Ask the wallet before spending: only a
+        // PENDING_ACCEPT offer gets a new secure cancel (cancel_dedup.hpp).
+        bool status_known = false;
+        int  status       = -1;
+        try {
+            const json rec = co_await wallet_->get_offer(
+                offer_id, /*file_contents=*/false);
+            if (rec.contains("status")) {
+                status       = trade_status::parse(rec["status"]);
+                status_known = trade_status::is_known(status);
+            }
+        } catch (const std::exception& e) {
+            logger_->debug("selective_cancel: status read failed for {} ({}) "
+                           "-- cancelling as before", offer_id.substr(0, 12),
+                           e.what());
+        }
+        const CancelPrecheck pre = precheck_cancel(status_known, status);
+        if (pre == CancelPrecheck::AlreadyCancelling) {
+            state_->mark_cancel_pending(offer_id);
+            cancelled_ids.push_back(offer_id);
+            logger_->info("selective_cancel: {} already has a cancel in the "
+                          "wallet (status {}) -- not sending another",
+                          offer_id.substr(0, 12), status);
+            continue;
+        }
+        if (pre == CancelPrecheck::LeaveToDetectFills) {
+            logger_->info("selective_cancel: {} is being taken or is closed "
+                          "(wallet status {}) -- no cancel; detect_fills owns it",
+                          offer_id.substr(0, 12), status);
+            continue;
+        }
+
         bool cancel_ok = false;
         bool needs_emergency = false;
         try {
             co_await cancel_offer_charged(
                 offer_id, cancel_fee_for(offer_id), /*secure=*/true);
             cancel_ok = true;
+        } catch (const rpc::ChiaRPCTransportError& e) {
+            // [CANCEL-DEDUP] NO ANSWER is not a refusal. The wallet may have
+            // built the spend: re-sending it next heartbeat is how two spends
+            // of one coin were made on 2026-12-12. Count it as sent; the S14
+            // escalation proves it on wallet and chain before any re-cancel.
+            if (cancel_counts_as_sent(/*transport_error=*/true,
+                                      rpc::cancel_possibly_submitted(
+                                          e.curl_code(), e.http_code()))) {
+                logger_->warn("selective_cancel: cancel of {} got NO ANSWER "
+                              "({}) -- treated as sent; marked cancel_pending "
+                              "for the S14 escalation, not re-sent",
+                              offer_id.substr(0, 12), e.what());
+                cancel_ok = true;
+            } else {
+                logger_->error("selective_cancel: failed to cancel {}: {}",
+                               offer_id.substr(0, 12), e.what());
+            }
         } catch (const rpc::ChiaRPCError& e) {
             const std::string_view msg{e.what()};
             needs_emergency =
@@ -4326,6 +4387,86 @@ asio::awaitable<std::vector<std::string>> OfferManager::reconcile_offers(
     }
 
     co_return removed_ids;
+}
+
+// ---------------------------------------------------------------------------
+// [ORPHAN-SWEEP 2026-12-16] sweep_untracked_offers -- see orphan_sweep.hpp.
+// ---------------------------------------------------------------------------
+
+asio::awaitable<std::vector<PendingOffer>> OfferManager::sweep_untracked_offers(
+    BlockHeight current_block)
+{
+    std::vector<PendingOffer> adopted;
+    std::size_t unattributed = 0;
+
+    constexpr std::int64_t kPageSize = 50;
+    // A wallet with more pending offers than this is not one this engine
+    // made; stop rather than walk it.
+    constexpr std::int64_t kMaxPages = 10;
+    std::int64_t offset = 0;
+
+    for (std::int64_t page = 0; page < kMaxPages; ++page) {
+        std::vector<json> records;
+        try {
+            records = co_await wallet_->get_all_offers(
+                offset, offset + kPageSize, /*file_contents=*/false,
+                /*include_completed=*/false,
+                /*sort_key=*/"RELEVANCE", /*reverse=*/false);
+        } catch (const rpc::ChiaRPCError& e) {
+            logger_->warn("[orphan-sweep] get_all_offers failed: {} -- "
+                          "sweep ends here", e.what());
+            break;
+        }
+
+        bool all_pending = true;
+        for (const auto& rec : records) {
+            if (!rec.contains("trade_id") || !rec.contains("status")) {
+                all_pending = false;
+                continue;
+            }
+            const int status = trade_status::parse(rec["status"]);
+            if (status != trade_status::kPendingAccept
+                && status != trade_status::kPendingConfirm
+                && status != trade_status::kPendingCancel) {
+                all_pending = false;
+                continue;
+            }
+            const std::string trade_id = rec["trade_id"].get<std::string>();
+            const bool tracked = !state_->get_offer(trade_id).offer_id.empty();
+            const bool pending_accept = (status == trade_status::kPendingAccept);
+            if (tracked || !pending_accept) {
+                continue;
+            }
+            auto parsed = try_parse_wallet_offer(rec, current_block);
+            if (!sweep_adopts(tracked, pending_accept, parsed.has_value())) {
+                ++unattributed;
+                continue;
+            }
+            state_->upsert_offer(*parsed);
+            logger_->warn("[orphan-sweep] ADOPTED untracked wallet offer {} "
+                          "({} {} on {} at {}) -- the wallet has it "
+                          "PENDING_ACCEPT and the engine had no record; the "
+                          "ladder now prices it like any other offer",
+                          trade_id.substr(0, 12),
+                          (parsed->side == Side::Bid) ? "BID" : "ASK",
+                          parsed->size, parsed->pair_name, parsed->price);
+            adopted.push_back(*parsed);
+        }
+
+        if (!sweep_reads_next_page(records.size(),
+                                   static_cast<std::size_t>(kPageSize),
+                                   all_pending)) {
+            break;
+        }
+        offset += kPageSize;
+    }
+
+    if (unattributed > 0) {
+        logger_->info("[orphan-sweep] {} untracked PENDING_ACCEPT offer(s) "
+                      "match no configured pair -- left alone (they may be "
+                      "the operator's own)", unattributed);
+    }
+    co_return adopted;
 }
 
 // ---------------------------------------------------------------------------
@@ -5007,6 +5148,7 @@ asio::awaitable<int> OfferManager::prune_stuck_transactions(
     std::int64_t max_age_seconds)
 {
     int wallets_pruned = 0;
+    last_prune_held_ = false;
     const auto now_epoch = std::chrono::duration_cast<std::chrono::seconds>(
         std::chrono::system_clock::now().time_since_epoch()).count();
 
@@ -5032,8 +5174,26 @@ asio::awaitable<int> OfferManager::prune_stuck_transactions(
                 // threshold -- lives in stuck_tx_verdict.hpp so ctest drives
                 // the same code this does rather than a copy of it. Only the
                 // JSON field reading above is still uncovered.
-                const auto row_class = classify_stuck_row(
-                    confirmed, age_known, age, has_bundle, max_age_seconds);
+                // [DEAD-ROW 2026-12-16] sent_to is [[peer, status, error],
+                // ...]; a row every peer refused as DOUBLE_SPEND can never
+                // land (stuck_tx_verdict.hpp, row_refused_as_double_spend).
+                int peers = 0;
+                int double_spend_peers = 0;
+                if (tx.contains("sent_to") && tx["sent_to"].is_array()) {
+                    for (const auto& entry : tx["sent_to"]) {
+                        ++peers;
+                        if (entry.is_array() && entry.size() >= 3
+                            && entry[2].is_string()
+                            && entry[2].get_ref<const std::string&>() == "DOUBLE_SPEND") {
+                            ++double_spend_peers;
+                        }
+                    }
+                }
+                const bool dead =
+                    row_refused_as_double_spend(peers, double_spend_peers);
+                const auto row_class = classify_stuck_row_seen(
+                    confirmed, age_known, age, has_bundle, max_age_seconds,
+                    dead);
 
                 if (row_class == StuckRowClass::Confirmed) {
                     continue;
@@ -5074,9 +5234,10 @@ asio::awaitable<int> OfferManager::prune_stuck_transactions(
                     if (tx.contains("name"))   tx_name = tx["name"].get<std::string>();
                     logger_->warn("[prune_stuck_tx] wallet {} stuck tx: "
                                   "type={} amount={} age={}s bundle={} "
-                                  "name={}",
+                                  "double_spend={} name={}",
                                   wid, tx_type, amount, age,
-                                  has_bundle ? "yes" : "no", tx_name);
+                                  has_bundle ? "yes" : "no",
+                                  dead ? "yes" : "no", tx_name);
                 }
             }
 
@@ -5087,6 +5248,7 @@ asio::awaitable<int> OfferManager::prune_stuck_transactions(
             // code this does; THIS CALL SITE IS NOT COVERED -- nothing in
             // cpp/tests constructs an OfferManager.
             if (stuck_count > 0 && fresh_count > 0) {
+                last_prune_held_ = true;
                 logger_->info("[prune_stuck_tx] wallet {} has {} stuck "
                               "transaction(s) but {} fresh/unknown-age "
                               "unconfirmed row(s) -- HOLDING the wallet-wide "

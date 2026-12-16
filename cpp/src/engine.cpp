@@ -15830,6 +15830,17 @@ asio::awaitable<void> Engine::step_manage_offers(BlockHeight block_height)
                                                      "wallet {} ({})",
                                                      sb.label, sb.wid);
                                     }
+                                    // [DEAD-ROW 2026-12-16] Held beside a
+                                    // fresh row: look again in a couple of
+                                    // blocks, not a whole interval.
+                                    if (offer_mgr_->last_prune_held()) {
+                                        last_stuck_tx_prune_block_ =
+                                            (block_height + kStuckTxPruneHeldRetry
+                                             > kStuckTxPruneInterval)
+                                                ? block_height + kStuckTxPruneHeldRetry
+                                                      - kStuckTxPruneInterval
+                                                : 0;
+                                    }
                                 } catch (const std::exception& e) {
                                     spdlog::warn("[Engine] Step 8: stuck tx "
                                                  "prune failed for {}: {}",
@@ -18280,6 +18291,56 @@ asio::awaitable<void> Engine::step_manage_offers(BlockHeight block_height)
     // [WALLET-CIRCUIT] C3.  Everything below is wallet reconciliation.
     if (!wallet_step_may_run("Step 8 reconciliation")) {
         co_return;
+    }
+
+    // -- [ORPHAN-SWEEP 2026-12-16] Live wallet offers the engine lost --------
+    // Independent of reconciliation_interval_blocks (0 on the live box): a
+    // create that got NO ANSWER may have left an offer in the wallet that no
+    // part of the engine knows, holding coins and priced at a stale ladder,
+    // until the next start. orphan_sweep.hpp has the incident and the rules.
+    if (offer_mgr_ && !dry_run_) {
+        const std::uint64_t no_answers = offer_mgr_->create_no_answer_count();
+        if (no_answers != orphan_sweep_seen_no_answers_) {
+            orphan_sweep_seen_no_answers_ = no_answers;
+            orphan_sweep_schedule_.note_no_answer(block_height);
+        }
+        if (orphan_sweep_schedule_.due(block_height)) {
+            try {
+                const auto adopted =
+                    co_await offer_mgr_->sweep_untracked_offers(block_height);
+                orphan_sweep_schedule_.mark_ran(block_height);
+                for (const auto& po : adopted) {
+                    // Mirrored to offer_log like the T4-11 adoptions below,
+                    // so a restart meets a known offer, not an orphan.
+                    try {
+                        DbOfferRecord rec;
+                        rec.offer_id        = po.offer_id;
+                        rec.pair_name       = po.pair_name;
+                        rec.side            = (po.side == Side::Bid) ? "bid" : "ask";
+                        rec.price_mojos     = po.price;
+                        rec.size_mojos      = po.size;
+                        rec.tier            = static_cast<int>(po.tier);
+                        rec.status          = db_status_for(po);
+                        rec.created_block   = po.created_at_block;
+                        rec.fee_mojos       = po.fee_mojos;
+                        rec.requested_asset = po.requested_asset;
+                        rec.requested_mojos = po.requested_mojos;
+                        db_->insert_offer(rec);
+                    } catch (const std::exception& e) {
+                        spdlog::warn("[Engine] Step 8: adopted offer {} not "
+                                     "written to offer_log: {}",
+                                     po.offer_id.substr(0, 12), e.what());
+                    }
+                }
+                if (!adopted.empty()) {
+                    spdlog::warn("[Engine] Step 8: orphan sweep adopted {} "
+                                 "untracked wallet offer(s)", adopted.size());
+                }
+            } catch (const std::exception& e) {
+                spdlog::warn("[Engine] Step 8: orphan sweep failed: {}",
+                             e.what());
+            }
+        }
     }
 
     // -- [T4-11] Periodic offer-state reconciliation -------------------------

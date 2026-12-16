@@ -1068,6 +1068,30 @@ public:
         BlockHeight current_block = 0);
 
     /**
+     * @brief [ORPHAN-SWEEP 2026-12-16] Adopt live wallet offers State lost.
+     *
+     * Reads the wallet's offers in RELEVANCE order (pending first) and stops
+     * at the first page that is not entirely pending. Every PENDING_ACCEPT
+     * record that is not in State and parses as a configured pair is
+     * upserted into State; records it cannot attribute are left alone and
+     * only counted (orphan_sweep.hpp says why). Runs whatever
+     * strategy.reconciliation_interval_blocks says.
+     *
+     * @return The offers it adopted, for the caller to persist to offer_log.
+     *         A wallet error ends the sweep with what it had.
+     */
+    asio::awaitable<std::vector<PendingOffer>> sweep_untracked_offers(
+        BlockHeight current_block);
+
+    /// [ORPHAN-SWEEP] Creates that ended with NO ANSWER since construction
+    /// (each one noted by note_create_outcome_unknown). The engine compares
+    /// it with the last value it saw to schedule a follow-up sweep.
+    [[nodiscard]] std::uint64_t create_no_answer_count() const noexcept
+    {
+        return create_no_answer_count_;
+    }
+
+    /**
      * @brief Startup reconciliation: scan wallet for orphaned offers.
      *
      * Queries the wallet for ALL PENDING_ACCEPT offers.  Known offers
@@ -1235,6 +1259,13 @@ public:
      *                        transaction is considered stuck (default 600 = 10 min).
      * @return Number of wallets that had stuck transactions cleared.
      */
+    /// [DEAD-ROW 2026-12-16] Whether the last prune_stuck_transactions()
+    /// call found stuck rows but HELD the wallet-wide delete because a fresh
+    /// row sat beside them. The engine then retries within a couple of
+    /// blocks, to catch the first moment nothing is in flight, instead of
+    /// waiting out its whole prune interval. The gate itself is unchanged.
+    [[nodiscard]] bool last_prune_held() const noexcept { return last_prune_held_; }
+
     asio::awaitable<int> prune_stuck_transactions(
         const std::vector<std::int64_t>& wallet_ids,
         std::int64_t max_age_seconds = 600);
@@ -1816,6 +1847,10 @@ private:
     /// [S74 / review #165, round 4] set_create_outcome_unknown_flag(). Owned
     /// by the engine (Engine::create_outcome_unknown_); nullptr until wired.
     bool* create_outcome_unknown_flag_{nullptr};
+    /// [ORPHAN-SWEEP] See create_no_answer_count().
+    std::uint64_t create_no_answer_count_{0};
+    /// [DEAD-ROW] See last_prune_held().
+    bool last_prune_held_{false};
 
     /// Record that a create FAILED without proving the wallet made no offer.
     ///
