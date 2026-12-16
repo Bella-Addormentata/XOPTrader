@@ -1068,6 +1068,36 @@ public:
         BlockHeight current_block = 0);
 
     /**
+     * @brief [ORPHAN-SWEEP 2026-12-16] Adopt live wallet offers State lost.
+     *
+     * Reads the wallet's offers in RELEVANCE order (pending first) and stops
+     * at the first page that is not entirely pending. Every PENDING_ACCEPT
+     * record that is not in State and parses as a configured pair is
+     * upserted into State; records it cannot attribute are left alone and
+     * only counted (orphan_sweep.hpp says why). Runs whatever
+     * strategy.reconciliation_interval_blocks says.
+     *
+     * @return The offers it adopted, for the caller to persist to offer_log,
+     *         and whether it read the whole pending region. A wallet error
+     *         ends the sweep with what it had and complete == false, so the
+     *         caller keeps the sweep due.
+     */
+    struct OrphanSweepResult {
+        std::vector<PendingOffer> adopted;
+        bool                      complete{false};
+    };
+    asio::awaitable<OrphanSweepResult> sweep_untracked_offers(
+        BlockHeight current_block);
+
+    /// [ORPHAN-SWEEP] Creates that ended with NO ANSWER since construction
+    /// (each one noted by note_create_outcome_unknown). The engine compares
+    /// it with the last value it saw to schedule a follow-up sweep.
+    [[nodiscard]] std::uint64_t create_no_answer_count() const noexcept
+    {
+        return create_no_answer_count_;
+    }
+
+    /**
      * @brief Startup reconciliation: scan wallet for orphaned offers.
      *
      * Queries the wallet for ALL PENDING_ACCEPT offers.  Known offers
@@ -1235,6 +1265,13 @@ public:
      *                        transaction is considered stuck (default 600 = 10 min).
      * @return Number of wallets that had stuck transactions cleared.
      */
+    /// [DEAD-ROW 2026-12-16] Whether the last prune_stuck_transactions()
+    /// call found stuck rows but HELD the wallet-wide delete because a fresh
+    /// row sat beside them. The engine then retries within a couple of
+    /// blocks, to catch the first moment nothing is in flight, instead of
+    /// waiting out its whole prune interval. The gate itself is unchanged.
+    [[nodiscard]] bool last_prune_held() const noexcept { return last_prune_held_; }
+
     asio::awaitable<int> prune_stuck_transactions(
         const std::vector<std::int64_t>& wallet_ids,
         std::int64_t max_age_seconds = 600);
@@ -1347,11 +1384,42 @@ public:
      * @param prefer_zero_fee  If true, try fee=0 secure cancel before the
      *                         descending fee loop (default: false).
      * @return true if the emergency cancel succeeded, false otherwise.
+     *
+     * [CANCEL-DEDUP 2026-12-16] A secure attempt that gets NO ANSWER
+     * (rpc::cancel_possibly_submitted) ends the ladder at once -- the wallet
+     * may have built it, and the next rung would spend the same coin again --
+     * returns false, and sets emergency_unanswered_ so a guarded caller can
+     * remember it like any other unanswered cancel.
      */
     asio::awaitable<bool> emergency_cancel(
         const std::string& offer_id,
         const std::string& context,
         bool prefer_zero_fee = false);
+
+    /// [CANCEL-DEDUP 2026-12-16] Outcome of cancel_one_guarded().
+    enum class GuardedCancel {
+        Sent,            ///< A cancel went out now; mark and report it.
+        MarkedOurs,      ///< Our earlier unanswered cancel is in the wallet.
+        MarkedObserved,  ///< Someone else's cancel is in flight; not reported.
+        Held,            ///< Nothing sent: being taken, closed, or settling.
+        Unanswered,      ///< Sent but NO ANSWER; remembered, not reported.
+        Failed,          ///< The wallet refused, or nothing could be sent.
+    };
+
+    /// [CANCEL-DEDUP 2026-12-16] One secure cancel behind cancel_dedup.hpp's
+    /// rules: read the wallet status first, never re-send a cancel that may
+    /// still be building, and remember one that got NO ANSWER. Marks
+    /// cancel_pending itself for Sent, MarkedOurs and MarkedObserved; the
+    /// caller reports only Sent and MarkedOurs (a tier freed, a fee spent).
+    asio::awaitable<GuardedCancel> cancel_one_guarded(
+        const std::string& offer_id, const char* context);
+
+    /// [CANCEL-DEDUP] Cancels that got NO ANSWER, by trade id, and when.
+    std::unordered_map<std::string, std::chrono::steady_clock::time_point>
+        unanswered_cancels_;
+    /// [CANCEL-DEDUP] Set by emergency_cancel when its ladder ended on a
+    /// secure attempt that got NO ANSWER.
+    bool emergency_unanswered_{false};
 
     /**
      * @brief Parse a wallet trade record into a PendingOffer.
@@ -1816,6 +1884,10 @@ private:
     /// [S74 / review #165, round 4] set_create_outcome_unknown_flag(). Owned
     /// by the engine (Engine::create_outcome_unknown_); nullptr until wired.
     bool* create_outcome_unknown_flag_{nullptr};
+    /// [ORPHAN-SWEEP] See create_no_answer_count().
+    std::uint64_t create_no_answer_count_{0};
+    /// [DEAD-ROW] See last_prune_held().
+    bool last_prune_held_{false};
 
     /// Record that a create FAILED without proving the wallet made no offer.
     ///

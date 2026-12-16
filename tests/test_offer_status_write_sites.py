@@ -194,9 +194,9 @@ def test_status_mapping_helpers_are_used_at_every_persist_and_restore_site():
     assert len(_call_arguments(engine, "pending_offer_from_db")) == 1, (
         "the boot restore must map rows through pending_offer_from_db"
     )
-    assert len(_call_arguments(engine, "db_status_for")) == 3, (
-        "boot orphan persistence, the reconcile mirror and the post-quote insert "
-        "must all persist db_status_for(State)"
+    assert len(_call_arguments(engine, "db_status_for")) == 4, (
+        "boot orphan persistence, the orphan-sweep mirror, the reconcile mirror "
+        "and the post-quote insert must all persist db_status_for(State)"
     )
     assert not re.search(r'\brec\.status\s*=\s*"pending"', engine), (
         "a literal 'pending' persist would write a live row for an offer whose "

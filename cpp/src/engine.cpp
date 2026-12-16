@@ -14231,6 +14231,17 @@ asio::awaitable<void> Engine::step_manage_offers(BlockHeight block_height)
 
     int total_stuck_offers = 0;
 
+    // [ORPHAN-SWEEP 2026-12-16] Noted here, above every gate below: a create
+    // that got NO ANSWER in the last heartbeat schedules its follow-up sweeps
+    // from THIS block even when a gate then ends this Step 8 early.
+    if (offer_mgr_) {
+        const std::uint64_t no_answers = offer_mgr_->create_no_answer_count();
+        if (no_answers != orphan_sweep_seen_no_answers_) {
+            orphan_sweep_seen_no_answers_ = no_answers;
+            orphan_sweep_schedule_.note_no_answer(block_height);
+        }
+    }
+
     // [S46] The recovered-cancel-intent sweep used to run HERE, above this
     // function's wallet sync gate. It now runs from poll_loop_coro above the
     // whole Step-8 gate chain -- see the note on Engine::sweep_cancel_intent.
@@ -14576,6 +14587,37 @@ asio::awaitable<void> Engine::step_manage_offers(BlockHeight block_height)
     }
 
     offer_mgr_->set_retire_pair_filter(nullptr);
+
+    // -- [ORPHAN-SWEEP 2026-12-16] Live wallet offers the engine lost --------
+    // Before anything posts: a create that got NO ANSWER may have left an
+    // offer in the wallet that no part of the engine knows, holding coins and
+    // priced off a stale ladder, until the next start -- and posting first
+    // would put a second offer beside it. Independent of
+    // reconciliation_interval_blocks (0 on the live box). orphan_sweep.hpp
+    // has the incident and the rules.
+    co_await persist_swept_offers(block_height);  // earlier failed writes
+    if (orphan_sweep_schedule_.due(block_height)
+        && wallet_step_may_run("Step 8 orphan sweep")) {
+        try {
+            const auto sweep =
+                co_await offer_mgr_->sweep_untracked_offers(block_height);
+            for (const auto& po : sweep.adopted) {
+                swept_unpersisted_.insert(po.offer_id);
+            }
+            co_await persist_swept_offers(block_height);
+            if (!sweep.adopted.empty()) {
+                spdlog::warn("[Engine] Step 8: orphan sweep adopted {} "
+                             "untracked wallet offer(s)", sweep.adopted.size());
+            }
+            // A sweep whose wallet read failed stays due: the next eligible
+            // heartbeat tries again rather than waiting out the interval.
+            if (sweep.complete) {
+                orphan_sweep_schedule_.mark_ran(block_height);
+            }
+        } catch (const std::exception& e) {
+            spdlog::warn("[Engine] Step 8: orphan sweep failed: {}", e.what());
+        }
+    }
 
     // [XCH-LOCK-LEDGER 2026-08-23] Seed the per-cycle XCH coin-lock budget
     // from the wallet's real free-coin list before any pair posts.  This is
@@ -15798,10 +15840,17 @@ asio::awaitable<void> Engine::step_manage_offers(BlockHeight block_height)
                             // transaction in the wallet, including the
                             // pending creates/cancels of pairs the flash-
                             // crash guard is holding.
+                            // [DEAD-ROW 2026-12-16] Or this wallet's own
+                            // held retry is due (note_prune_held).
+                            const bool held_retry_due =
+                                prune_held_retry_due(sb.wid, block_height);
                             if (!step8_pair_filter_ && !warp_send_here
-                                && block_height >= last_stuck_tx_prune_block_
-                                                   + kStuckTxPruneInterval) {
-                                last_stuck_tx_prune_block_ = block_height;
+                                && (held_retry_due
+                                    || block_height >= last_stuck_tx_prune_block_
+                                                       + kStuckTxPruneInterval)) {
+                                if (!held_retry_due) {
+                                    last_stuck_tx_prune_block_ = block_height;
+                                }
                                 // [WARP-LOST-SEND] Asked again, fresh, on
                                 // the tick that deletes: the GUI reserves
                                 // a send in warp_jobs.db before its RPC,
@@ -15830,6 +15879,7 @@ asio::awaitable<void> Engine::step_manage_offers(BlockHeight block_height)
                                                      "wallet {} ({})",
                                                      sb.label, sb.wid);
                                     }
+                                    note_prune_held(sb.wid, block_height);
                                 } catch (const std::exception& e) {
                                     spdlog::warn("[Engine] Step 8: stuck tx "
                                                  "prune failed for {}: {}",
@@ -15933,6 +15983,40 @@ asio::awaitable<void> Engine::step_manage_offers(BlockHeight block_height)
                             // [STUCK-TX-COUNT] Seen clear: whatever is pending
                             // on it later in this heartbeat is a fresh spend.
                             pending_streak_by_wallet_.erase(sb.wid);
+                            // [DEAD-ROW 2026-12-16] A held prune's retry does
+                            // not wait for pending change: the fresh row that
+                            // held it may have confirmed, and Chia's
+                            // pending_change leaves out bundled rows that are
+                            // not in the mempool -- the dead ones included.
+                            // Same guards as the periodic prune above.
+                            if (!step8_pair_filter_
+                                && prune_held_retry_due(sb.wid, block_height)
+                                && pending_wallets_this_block.count(sb.wid) == 0) {
+                                if (wallet_holds_warp_send(sb.wid, block_height,
+                                                           /*fresh=*/true)) {
+                                    spdlog::info("[Engine] Step 8: held-prune "
+                                                 "retry of wallet {} skipped -- "
+                                                 "a warp send is reserved on it",
+                                                 sb.label);
+                                } else {
+                                    try {
+                                        auto pruned = co_await
+                                            offer_mgr_->prune_stuck_transactions(
+                                                {sb.wid}, /*max_age_seconds=*/600);
+                                        if (pruned > 0) {
+                                            spdlog::info("[Engine] Step 8: pruned "
+                                                         "stuck transactions from "
+                                                         "wallet {} ({}) on a held "
+                                                         "retry", sb.label, sb.wid);
+                                        }
+                                        note_prune_held(sb.wid, block_height);
+                                    } catch (const std::exception& e) {
+                                        spdlog::warn("[Engine] Step 8: held-prune "
+                                                     "retry failed for {}: {}",
+                                                     sb.label, e.what());
+                                    }
+                                }
+                            }
                         }
 
                         // Gate 2: spendable reserve too low (fractional).
@@ -29190,6 +29274,72 @@ bool Engine::wallet_step_may_run(std::string_view step)
 // is inert unless fees.controller_enabled (FeeTracker::controller_active).
 // Every block count is a PEAK height.
 // ---------------------------------------------------------------------------
+
+// ---------------------------------------------------------------------------
+// [DEAD-ROW 2026-12-16] Per-wallet retry of a prune that HELD.
+// ---------------------------------------------------------------------------
+void Engine::note_prune_held(std::int64_t wid, BlockHeight block_height)
+{
+    if (offer_mgr_ && offer_mgr_->last_prune_held()) {
+        prune_held_retry_at_[wid] = block_height + kStuckTxPruneHeldRetry;
+    } else {
+        prune_held_retry_at_.erase(wid);
+    }
+}
+
+bool Engine::prune_held_retry_due(std::int64_t wid,
+                                  BlockHeight  block_height) const
+{
+    const auto it = prune_held_retry_at_.find(wid);
+    return it != prune_held_retry_at_.end() && block_height >= it->second;
+}
+
+// ---------------------------------------------------------------------------
+// [ORPHAN-SWEEP 2026-12-16] persist_swept_offers -- write adopted offers to
+// offer_log, retrying any write that failed on an earlier heartbeat.
+//
+// An adopted offer is in State at once, so a later sweep sees it as tracked
+// and would never write it again; the pending set is what keeps the write
+// owed. Each retry writes the offer as State holds it NOW (db_status_for), so
+// a cancel submitted meanwhile is kept. One that has left State -- filled or
+// closed before its row could be written -- is dropped with a warning: its
+// outcome was booked elsewhere and there is no live state left to write.
+// ---------------------------------------------------------------------------
+asio::awaitable<void> Engine::persist_swept_offers(BlockHeight /*block_height*/)
+{
+    for (auto it = swept_unpersisted_.begin(); it != swept_unpersisted_.end();) {
+        const PendingOffer po = state_->get_offer(*it);
+        if (po.offer_id.empty()) {
+            spdlog::warn("[Engine] Step 8: adopted offer {} left State before "
+                         "its offer_log row was written -- dropped",
+                         it->substr(0, 12));
+            it = swept_unpersisted_.erase(it);
+            continue;
+        }
+        try {
+            DbOfferRecord rec;
+            rec.offer_id        = po.offer_id;
+            rec.pair_name       = po.pair_name;
+            rec.side            = (po.side == Side::Bid) ? "bid" : "ask";
+            rec.price_mojos     = po.price;
+            rec.size_mojos      = po.size;
+            rec.tier            = static_cast<int>(po.tier);
+            rec.status          = db_status_for(po);
+            rec.created_block   = po.created_at_block;
+            rec.fee_mojos       = po.fee_mojos;
+            rec.requested_asset = po.requested_asset;
+            rec.requested_mojos = po.requested_mojos;
+            db_->insert_offer(rec);
+            it = swept_unpersisted_.erase(it);
+        } catch (const std::exception& e) {
+            spdlog::warn("[Engine] Step 8: adopted offer {} not written to "
+                         "offer_log yet ({}) -- retried next heartbeat",
+                         it->substr(0, 12), e.what());
+            ++it;
+        }
+    }
+    co_return;
+}
 
 std::uint64_t Engine::cancel_fees_paid(const std::vector<std::string>& ids,
                                        std::uint64_t                   legacy_fee) const

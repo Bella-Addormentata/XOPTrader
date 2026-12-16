@@ -829,10 +829,10 @@ TEST(UniqueRequestWiring, Step8MovesTheTiersItThenPostsAndRecords)
                           ": std::nullopt);"),
               std::string::npos);
 
-    // An offer adopted at boot or mirrored from State is persisted with the
-    // request State holds for it.
-    EXPECT_EQ(count_of(engine, "rec.requested_asset = po.requested_asset;"), 2u);
-    EXPECT_EQ(count_of(engine, "rec.requested_mojos = po.requested_mojos;"), 2u);
+    // An offer adopted at boot, adopted by the orphan sweep, or mirrored from
+    // State is persisted with the request State holds for it.
+    EXPECT_EQ(count_of(engine, "rec.requested_asset = po.requested_asset;"), 3u);
+    EXPECT_EQ(count_of(engine, "rec.requested_mojos = po.requested_mojos;"), 3u);
 }
 
 TEST(UniqueRequestWiring, OffersReadBackFromTheWalletKeepWhatTheyAskFor)
