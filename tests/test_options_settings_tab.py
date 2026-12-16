@@ -103,7 +103,7 @@ def _shared_book(tmp_path: Path, **extra) -> Path:
         "enabled": True,
         "wallet": {"share_trading_wallet": True, "address": ADDRESS},
         "contract_xch": 0.5,
-        "expiries": ["2026-12-04T14:00:00Z"],
+        "expiries": ["2099-12-04T14:00:00Z"],
         "call_strikes_pct": [110, 120],
         "put_strikes_pct": [],
         "limits": {"max_locked_xch": 1.0, "max_locked_quote": 1, "max_contracts": 2},
@@ -132,7 +132,7 @@ def test_the_tab_shows_the_options_section(panel, tmp_path):
     assert tab.fence.currentIndex() == 0, "auto, the default"
     assert tab.size_mode.currentIndex() == _SIZE_FIXED and not tab.contract_xch.isHidden()
     assert tab.contract_xch.value() == 0.5
-    assert tab.expiries.text() == "2026-12-04T14:00:00Z"
+    assert tab.expiries.text() == "2099-12-04T14:00:00Z"
     assert tab.call_strikes.text() == "110, 120" and tab.put_strikes.text() == ""
     assert tab.limit_fields["max_locked_xch"].text() == "1"
     assert tab.target_mode.currentText() == TARGET_MODES[0]
@@ -148,7 +148,7 @@ def test_editing_the_tab_saves_its_keys_and_keeps_the_rest(panel, tmp_path, monk
     before = _saved_options(cfg_path)
     panel.load_config(str(cfg_path))
     tab = panel._options_section
-    tab.expiries.setText("2026-12-04T14:00:00Z, 2026-12-11T14:00:00Z")
+    tab.expiries.setText("2099-12-04T14:00:00Z, 2099-12-11T14:00:00Z")
     tab.target_mode.setCurrentIndex(1)  # Custom
     tab.target_xch.setValue(2.0)
     tab.target_quote.setValue(3.0)
@@ -156,7 +156,7 @@ def test_editing_the_tab_saves_its_keys_and_keeps_the_rest(panel, tmp_path, monk
     assert panel.save_config(str(cfg_path)) is True, _refusals(monkeypatch)
 
     after = _saved_options(cfg_path)
-    assert after["expiries"] == ["2026-12-04T14:00:00Z", "2026-12-11T14:00:00Z"]
+    assert after["expiries"] == ["2099-12-04T14:00:00Z", "2099-12-11T14:00:00Z"]
     assert after["target"] == {"xch": 2.0, "quote": 3.0, "tolerance_pct": 20}
     assert after["wallet"]["engine_fence"] == "auto"
     # What the tab does not own is as it was.
@@ -225,7 +225,7 @@ def test_switching_to_the_shared_wallet_clears_the_dedicated_connection(panel, t
         wallet=_DEDICATED,
         enabled=True,
         contract_xch=0.5,
-        expiries=["2026-12-04T14:00:00Z"],
+        expiries=["2099-12-04T14:00:00Z"],
     )
     panel.load_config(str(cfg_path))
     tab = panel._options_section
@@ -249,7 +249,7 @@ def test_edited_dedicated_secrets_reach_secrets_yaml(panel, tmp_path):
         wallet=_DEDICATED,
         enabled=True,
         contract_xch=0.5,
-        expiries=["2026-12-04T14:00:00Z"],
+        expiries=["2099-12-04T14:00:00Z"],
         limits={"max_locked_xch": 1.0, "max_contracts": 2},
     )
     panel.load_config(str(cfg_path))
@@ -278,8 +278,8 @@ def test_a_zero_tolerance_stays_zero(panel, tmp_path):
 
 
 def test_numeric_expiries_show_as_dates(panel, tmp_path):
-    panel.load_config(str(_shared_book(tmp_path, expiries=[1796392800])))
-    assert panel._options_section.expiries.text() == "2026-12-04T14:00:00Z"
+    panel.load_config(str(_shared_book(tmp_path, expiries=[4100076000])))
+    assert panel._options_section.expiries.text() == "2099-12-04T14:00:00Z"
 
 
 def test_an_infinite_limit_is_refused_not_crashed_on(panel, tmp_path):
@@ -334,9 +334,9 @@ def test_fixed_dates_are_still_there_for_whoever_wants_them(panel, tmp_path):
     panel.load_config(str(cfg_path))
     tab = panel._options_section
     tab.expiry_mode.setCurrentIndex(1)
-    tab.expiries.setText("2026-12-04T08:00:00Z")
+    tab.expiries.setText("2099-12-04T08:00:00Z")
     assert panel.save_config(str(cfg_path)) is True, _SAID
-    assert _saved_options(cfg_path)["expiries"] == ["2026-12-04T08:00:00Z"]
+    assert _saved_options(cfg_path)["expiries"] == ["2099-12-04T08:00:00Z"]
 
 
 def test_none_winds_down_and_a_fixed_list_needs_a_date(panel, tmp_path):
@@ -367,7 +367,7 @@ def _dedicated_book(tmp_path: Path) -> Path:
         wallet=_DEDICATED,
         enabled=True,
         contract_xch=0.5,
-        expiries=["2026-12-04T14:00:00Z"],
+        expiries=["2099-12-04T14:00:00Z"],
         limits={"max_locked_xch": 1.0, "max_contracts": 2},
     )
 
@@ -830,7 +830,7 @@ def test_the_ladder_hint_counts_fixed_dates_as_the_book_does(panel, tmp_path):
     limits = {**_FOUR_SLOTS, "max_locked_xch": 20}
     cfg_path = _auto_book(
         tmp_path,
-        expiries=["2026-12-04T14:00:00Z", "2026-12-04T15:00:00+01:00"],
+        expiries=["2099-12-04T14:00:00Z", "2099-12-04T15:00:00+01:00"],
         limits=limits,
     )
     panel.load_config(str(cfg_path))
@@ -839,7 +839,7 @@ def test_the_ladder_hint_counts_fixed_dates_as_the_book_does(panel, tmp_path):
     assert tab.size_hint.text() == f"Calls, smallest first: 2 of 1 XCH (2 XCH locked). {_NO_ROOM}"
     assert "21 XCH" in tab.target_hint.text(), "20 XCH plus one 1 XCH contract"
 
-    tab.expiries.setText("2026-12-04T14:00:00Z, 2026-12-11T14:00:00Z")  # two expiries
+    tab.expiries.setText("2099-12-04T14:00:00Z, 2099-12-11T14:00:00Z")  # two expiries
     assert tab.size_hint.text().startswith("Calls, smallest first: 4 of 1 XCH")
 
     tab.expiries.setText("next friday, next friday")  # the book refuses it on Save
